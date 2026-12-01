@@ -7,6 +7,12 @@ import android.net.NetworkCapabilities
 internal object RunPrefs {
     private fun prefs(c: Context) = c.getSharedPreferences("run_settings", Context.MODE_PRIVATE)
 
+    fun installGuardDisabled(c: Context) = prefs(c).getBoolean("disable_install_guard", false)
+
+    fun setInstallGuardDisabled(c: Context, disabled: Boolean) {
+        prefs(c).edit().putBoolean("disable_install_guard", disabled).apply()
+    }
+
     fun useAccessibility(c: Context) = prefs(c).getBoolean("use_accessibility", false)
 
     fun setUseAccessibility(c: Context, enabled: Boolean) {

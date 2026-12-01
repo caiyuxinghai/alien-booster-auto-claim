@@ -38,7 +38,10 @@ internal class BackgroundClient(context: Context) {
         START_CONTINUOUS_FOREGROUND(Mode.CONTINUOUS_FOREGROUND),
         STOP,
         RECOVER_STORES,
-        RESTART_HELPER
+        RESTART_HELPER;
+
+        fun wireName(disableInstallGuard: Boolean): String =
+            if (mode != null && disableInstallGuard) name + "_NO_INSTALL_GUARD" else name
     }
     enum class State { IDLE, RUNNING, WAITING, STOPPED, DONE, ERROR, RECOVERING, RECOVERED, RECOVERY_FAILED, RESTARTING }
     enum class Mode(val prefix: String, val label: String, val foreground: Boolean) {
@@ -71,11 +74,12 @@ internal class BackgroundClient(context: Context) {
         ) : Result()
     }
 
-    private val tokenFile = AtomicFile(File(context.applicationContext.filesDir, "dual.token"))
+    private val app = context.applicationContext
+    private val tokenFile = AtomicFile(File(app.filesDir, "dual.token"))
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun request(command: Command, onResult: (Result) -> Unit) {
-        enqueue(command.name, onResult)
+        enqueue(command.wireName(command.mode != null && RunPrefs.installGuardDisabled(app)), onResult)
     }
 
     fun applyNetworkPolicy(allowed: Boolean, onResult: (Result) -> Unit) {
@@ -252,7 +256,7 @@ internal class BackgroundClient(context: Context) {
         val owner = fields[2].toIntOrNull()?.takeIf { it in -1..21 } ?: throw IOException("Invalid owner progress")
         val clone = fields[3].toIntOrNull()?.takeIf { it in -1..21 } ?: throw IOException("Invalid clone progress")
         if (!fields[4].startsWith(STATUS_PROTOCOL)) {
-            return Result.Failed("助手版本需要更新，请在设置中重新接入或使用 0.14.1 恢复包", needsUpgrade = true)
+            return Result.Failed("助手版本需要更新，请在设置中重新接入或使用 0.14.2 恢复包", needsUpgrade = true)
         }
         val payload = fields[4].removePrefix(STATUS_PROTOCOL)
         val instanceId = payload.substringBefore(' ', "")
@@ -266,7 +270,7 @@ internal class BackgroundClient(context: Context) {
 
     companion object {
         private const val PORT = 34783
-        private const val STATUS_PROTOCOL = "[0.14.1] "
+        private const val STATUS_PROTOCOL = "[0.14.2] "
         private const val HEX = "0123456789abcdef"
         private val random = SecureRandom()
         private val tokenLock = Any()

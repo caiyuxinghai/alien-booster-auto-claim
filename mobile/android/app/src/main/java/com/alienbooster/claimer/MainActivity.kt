@@ -242,6 +242,12 @@ class MainActivity : Activity() {
         connectivity.addView(network, row(height = 48))
         connectivity.addView(label("关闭时仅在 Wi-Fi 下观看。", 13, muted))
         body.addView(connectivity)
+        val protection = card()
+        protection.addView(toggle("关闭下载安装保护", RunPrefs.installGuardDisabled(this)) { disabled ->
+            RunPrefs.setInstallGuardDisabled(this, disabled)
+        }, row(height = 48))
+        protection.addView(label("从下次领取生效。关闭保护后，商店保持可用，广告可能自行下载或安装应用。", 13, muted))
+        body.addView(protection, row(top = 12))
         val timer = card()
         timer.addView(label("每日定时", 14, accent, true))
         schedule = toggle("定时领取", RunPrefs.scheduleEnabled(this)) { on ->

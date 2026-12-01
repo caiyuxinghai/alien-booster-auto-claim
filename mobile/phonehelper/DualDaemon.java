@@ -50,7 +50,7 @@ public final class DualDaemon {
     private static final int PORT = 34783;
     // The supervisor distinguishes an acknowledged restart from a crash.
     private static final int RESTART_EXIT = 75;
-    private static final String STATUS_PROTOCOL = "[0.14.1] ";
+    private static final String STATUS_PROTOCOL = "[0.14.2] ";
     private static final String TARGET = "com.etalien.booster";
     private static final String[] STORES = {"com.hihonor.appmarket", "com.android.vending", "com.hihonor.gamecenter"};
     private static final Pattern INSTALL_PRIVILEGE = Pattern.compile(
@@ -173,12 +173,17 @@ public final class DualDaemon {
         writeLine(socket, "AUTH\t" + hex(random) + "\t" + mac(token, "hello\t" + nonces));
 
         String[] command = readLine(socket, deadline, 124).split("\\t", -1);
-        Mode requested = command.length == 3 ? Mode.fromCommand(command[1]) : null;
+        String wireAction = command.length == 3 ? command[1] : "";
+        boolean noInstallGuard = wireAction.endsWith("_NO_INSTALL_GUARD");
+        String action = noInstallGuard ?
+            wireAction.substring(0, wireAction.length() - "_NO_INSTALL_GUARD".length()) : wireAction;
+        Mode requested = command.length == 3 ? Mode.fromCommand(action) : null;
         if (command.length != 3 || !"CMD".equals(command[0]) ||
-            (requested == null && !command[1].matches(
+            (noInstallGuard && requested == null && !"SCHEDULE_ALL_BACKGROUND".equals(action)) ||
+            (requested == null && !action.matches(
                 "STATUS|STOP|NET_WIFI_ONLY|NET_ALLOW_MOBILE|SCHEDULE_ALL_BACKGROUND|RECOVER_STORES|RESTART_HELPER")
-                && !TaskHistory.supports(command[1])) ||
-            !MessageDigest.isEqual(mac(token, "cmd\t" + nonces + "\t" + command[1])
+                && !TaskHistory.supports(action)) ||
+            !MessageDigest.isEqual(mac(token, "cmd\t" + nonces + "\t" + wireAction)
                 .getBytes(StandardCharsets.US_ASCII), command[2].getBytes(StandardCharsets.US_ASCII))) return;
         String reply;
         if (TaskHistory.supports(command[1])) {
@@ -191,7 +196,6 @@ public final class DualDaemon {
             return;
         }
         synchronized (DualDaemon.class) {
-            String action = command[1];
             boolean busy = worker != null && worker.isAlive();
             if ("RESTART_HELPER".equals(action)) {
                 String error = null;
@@ -211,8 +215,8 @@ public final class DualDaemon {
                 writeLine(socket, reply + "\t" + mac(token, "result\t" + nonces + "\t" + reply));
                 return;
             }
-            if (requested != null) start(requested);
-            else if ("SCHEDULE_ALL_BACKGROUND".equals(action)) start(Mode.ALL_BACKGROUND);
+            if (requested != null) start(requested, noInstallGuard);
+            else if ("SCHEDULE_ALL_BACKGROUND".equals(action)) start(Mode.ALL_BACKGROUND, noInstallGuard);
             else if ("RECOVER_STORES".equals(action)) recoverStores();
             else if (action.startsWith("NET_")) {
                 boolean next = "NET_ALLOW_MOBILE".equals(action);
@@ -294,16 +298,16 @@ public final class DualDaemon {
         return out.toString();
     }
 
-    private static void start(Mode requested) {
+    private static void start(Mode requested, boolean noInstallGuard) {
         if (worker != null && worker.isAlive()) return;
         mode = requested;
-        System.out.println("DUAL_MODE " + requested.name());
+        System.out.println("DUAL_MODE " + requested.name() + " NO_INSTALL_GUARD=" + noInstallGuard);
         stop = false;
         owner = -1;
         clone = -1;
         progress = Collections.emptyMap();
-        update("RUNNING", "正在核对安装保护");
-        worker = new Thread(() -> run(requested), "dual-claim");
+        update("RUNNING", noInstallGuard ? "下载安装保护已关闭，正在核对账号和网络" : "正在核对安装保护");
+        worker = new Thread(() -> run(requested, noInstallGuard), "dual-claim");
         worker.start();
     }
 
@@ -331,7 +335,7 @@ public final class DualDaemon {
         worker.start();
     }
 
-    private static void run(Mode requested) {
+    private static void run(Mode requested, boolean noInstallGuard) {
         String finalState = "DONE";
         String finalDetail = "本轮已核对所有选定账号";
         try {
@@ -351,7 +355,7 @@ public final class DualDaemon {
                 boolean complete;
                 String result = "";
                 try {
-                    result = runCycle(requested, selection, continuation);
+                    result = runCycle(requested, selection, continuation, noInstallGuard);
                     complete = true;
                 } catch (InstallChangedBeforeAd busy) {
                     if (requested.foreground) throw busy;
@@ -391,8 +395,9 @@ public final class DualDaemon {
         }
     }
 
-    private static String runCycle(Mode requested, Selection selection, boolean continuation) throws Exception {
-        Lease lease = new Lease(selection.profiles);
+    private static String runCycle(Mode requested, Selection selection, boolean continuation,
+                                   boolean noInstallGuard) throws Exception {
+        Lease lease = new Lease(selection.profiles, noInstallGuard);
         long startedAt = System.currentTimeMillis();
         long startClock = SystemClock.elapsedRealtime();
         Map<Integer,Integer> first = new TreeMap<>();
@@ -428,6 +433,7 @@ public final class DualDaemon {
 
                 @Override public boolean prepareAd() throws Exception {
                     checkStop();
+                    if (lease.noInstallGuard) return false;
                     if (lease.started) return false;
                     update("RUNNING", withProgress(selection, "正在启用本轮广告安装保护"));
                     lease.start();
@@ -444,6 +450,8 @@ public final class DualDaemon {
                 try (Screen screen = requested.foreground ? null : new Screen()) {
                     confirmed = PhoneBatch.tryOneOwnerAd(screen == null ? 0 : screen.id(), control);
                 } catch (PhoneBatch.Outside | PhoneBatch.Transient interruption) {
+                    System.out.println("DUAL_DIAG TRIAL_INTERRUPTED " + interruption.getClass().getSimpleName() +
+                        " " + interruption.getMessage());
                     checkStop();
                     throw new IOException("虚拟屏试跑中断，未确认入账", interruption);
                 }
@@ -625,8 +633,10 @@ public final class DualDaemon {
                     PhoneBatch.Outside outside = (PhoneBatch.Outside) interruption;
                     System.out.println("DUAL_DIAG VIRTUAL_OUTSIDE u" + outside.user + " " +
                         outside.packageName + "/" + outside.activity);
-                    if (!canRecoverFrom(outside, profiles)) {
-                        throw new IOException("广告跳到系统窗口或有安装权限的应用，已暂停");
+                    if (!canRecoverFrom(outside, profiles, lease.noInstallGuard)) {
+                        throw new IOException(lease.noInstallGuard
+                            ? "广告跳到无法核实的系统窗口，已暂停"
+                            : "广告跳到系统窗口或有安装权限的应用，已暂停");
                     }
                 }
                 lease.check(true);
@@ -647,7 +657,8 @@ public final class DualDaemon {
     }
 
     // The old owned display has already closed. These checks never open the foreign app.
-    private static boolean canRecoverFrom(PhoneBatch.Outside outside, List<Integer> profiles) throws IOException {
+    private static boolean canRecoverFrom(PhoneBatch.Outside outside, List<Integer> profiles,
+                                          boolean noInstallGuard) throws IOException {
         String pkg = outside.packageName;
         if ((outside.user != 0 && !profiles.contains(outside.user)) ||
                 !pkg.matches("[a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+")) return false;
@@ -660,8 +671,10 @@ public final class DualDaemon {
             if (!Arrays.asList(packages.split("\\r?\\n")).contains("package:" + pkg)) return false;
         }
         String metadata = shell(8, "dumpsys", "package", pkg);
-        if (!metadata.contains("Package [" + pkg + "]") || INSTALL_PRIVILEGE.matcher(metadata).find()) return false;
+        if (!metadata.contains("Package [" + pkg + "]") ||
+                (!noInstallGuard && INSTALL_PRIVILEGE.matcher(metadata).find())) return false;
         if (honorChooser && !metadata.contains("codePath=/system/app/HnResolver")) return false;
+        if (noInstallGuard) return true;
         String appOps = shell(5, "cmd", "appops", "get", "--user", userId, pkg, "REQUEST_INSTALL_PACKAGES");
         Matcher explicit = Pattern.compile("(?m)^REQUEST_INSTALL_PACKAGES:[ \\t]*(\\w+)").matcher(appOps);
         if (explicit.find()) return explicit.group(1).matches("ignore|deny|default");
@@ -707,19 +720,22 @@ public final class DualDaemon {
         private final Set<String> initial = new HashSet<>();
         private final Set<String> stores = new HashSet<>();
         private final List<Integer> profiles;
+        private final boolean noInstallGuard;
         private boolean started;
         private long runDeadline;
         private long lastCheck;
         private long lastNetworkCheck;
 
-        Lease(List<Integer> profiles) {
+        Lease(List<Integer> profiles, boolean noInstallGuard) {
             this.profiles = profiles;
+            this.noInstallGuard = noInstallGuard;
         }
 
         void preflight(Mode requested, Selection selection) throws Exception {
             for (;;) {
                 checkStop();
                 checkNetwork(true);
+                if (noInstallGuard) break;
                 try {
                     initial.addAll(installSessions());
                     break;
@@ -729,8 +745,10 @@ public final class DualDaemon {
                     awaitNextCycle(requested, selection, INSTALL_RECHECK_MS);
                 }
             }
-            update("RUNNING", withProgress(selection, "正在核对直接安装权限"));
-            verifyInstallPermissions();
+            if (!noInstallGuard) {
+                update("RUNNING", withProgress(selection, "正在核对直接安装权限"));
+                verifyInstallPermissions();
+            }
             runDeadline = SystemClock.elapsedRealtime() + RUN_LIMIT_MS;
         }
 
@@ -766,11 +784,13 @@ public final class DualDaemon {
             checkNetwork(immediately);
             long now = SystemClock.elapsedRealtime();
             if (now >= runDeadline) throw new CycleLimit();
+            if (noInstallGuard) return;
             if (!immediately && now - lastCheck < 8_000) return;
             verifyProtection(now);
         }
 
         private void verifyProtection(long now) throws IOException {
+            if (noInstallGuard) return;
             verifyInstallPermissions();
             Set<String> sessions;
             try {

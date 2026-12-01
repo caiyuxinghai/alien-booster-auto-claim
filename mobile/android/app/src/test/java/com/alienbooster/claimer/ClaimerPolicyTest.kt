@@ -81,6 +81,16 @@ class ClaimerPolicyTest {
     }
 
     @Test
+    fun installGuardCommand_changesOnlyTaskRequests() {
+        assertEquals("START", BackgroundClient.Command.START.wireName(false))
+        assertEquals("START_NO_INSTALL_GUARD", BackgroundClient.Command.START.wireName(true))
+        assertEquals("SCHEDULE_ALL_BACKGROUND_NO_INSTALL_GUARD",
+            BackgroundClient.Command.SCHEDULE_ALL_BACKGROUND.wireName(true))
+        assertEquals("STATUS", BackgroundClient.Command.STATUS.wireName(true))
+        assertEquals("STOP", BackgroundClient.Command.STOP.wireName(true))
+    }
+
+    @Test
     fun dueTime_skipsPastAndSentDays() {
         val zone = ZoneId.of("Asia/Shanghai")
         val now = LocalDateTime.of(2026, 11, 25, 9, 0).atZone(zone).toInstant().toEpochMilli()

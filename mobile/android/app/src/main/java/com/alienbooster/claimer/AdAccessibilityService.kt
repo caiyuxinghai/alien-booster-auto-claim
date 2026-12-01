@@ -28,6 +28,7 @@ import java.util.Locale
 class AdAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private var active = false
+    private var noInstallGuard = false
     private var generation = 0
     private var sessionLimit = 21
     private var credits = 0
@@ -80,7 +81,7 @@ class AdAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!active || event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        if (!active || noInstallGuard || event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         if (event.packageName?.toString() !in installSurfaces) return
         val root = rootInActiveWindow ?: return
         val packageName = root.packageName?.toString()
@@ -124,6 +125,7 @@ class AdAccessibilityService : AccessibilityService() {
             return
         }
         generation++
+        noInstallGuard = RunPrefs.installGuardDisabled(this)
         active = true
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(NotificationChannel("run", "自动领取运行状态", NotificationManager.IMPORTANCE_LOW))
@@ -212,7 +214,7 @@ class AdAccessibilityService : AccessibilityService() {
             return
         }
         noScreenAt = 0
-        if (root.packageName?.toString() in installSurfaces) {
+        if (!noInstallGuard && root.packageName?.toString() in installSurfaces) {
             root.recycle()
             stopForInstallSurface()
             return

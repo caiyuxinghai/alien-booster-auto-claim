@@ -9,8 +9,8 @@ android {
         applicationId = "com.alienbooster.claimer"
         minSdk = 26
         targetSdk = 34
-        versionCode = 54
-        versionName = "0.14.1"
+        versionCode = 55
+        versionName = "0.14.2"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
