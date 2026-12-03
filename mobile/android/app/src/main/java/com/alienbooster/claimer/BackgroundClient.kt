@@ -256,7 +256,7 @@ internal class BackgroundClient(context: Context) {
         val owner = fields[2].toIntOrNull()?.takeIf { it in -1..21 } ?: throw IOException("Invalid owner progress")
         val clone = fields[3].toIntOrNull()?.takeIf { it in -1..21 } ?: throw IOException("Invalid clone progress")
         if (!fields[4].startsWith(STATUS_PROTOCOL)) {
-            return Result.Failed("助手版本需要更新，请在设置中重新接入或使用 0.14.2 恢复包", needsUpgrade = true)
+            return Result.Failed("助手版本需要更新，请在设置中重新接入或使用 0.14.5 恢复包", needsUpgrade = true)
         }
         val payload = fields[4].removePrefix(STATUS_PROTOCOL)
         val instanceId = payload.substringBefore(' ', "")
@@ -270,7 +270,7 @@ internal class BackgroundClient(context: Context) {
 
     companion object {
         private const val PORT = 34783
-        private const val STATUS_PROTOCOL = "[0.14.2] "
+        private const val STATUS_PROTOCOL = "[0.14.5] "
         private const val HEX = "0123456789abcdef"
         private val random = SecureRandom()
         private val tokenLock = Any()

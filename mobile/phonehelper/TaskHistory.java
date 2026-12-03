@@ -22,6 +22,24 @@ final class TaskHistory {
 
     private TaskHistory() {}
 
+    /** Keeps history persistence failures from replacing the collection result. */
+    static final class Status {
+        private boolean writeFailed;
+
+        void record(long started, long end, long elapsed, String mode, String reason, int gained) {
+            try {
+                TaskHistory.add(started, end, elapsed, mode, reason, gained);
+            } catch (IOException error) {
+                writeFailed = true;
+                System.out.println("DUAL_DIAG HISTORY_WRITE_FAILED");
+            }
+        }
+
+        String withWarning(String detail) {
+            return writeFailed ? detail + "（有耗时记录未保存）" : detail;
+        }
+    }
+
     static boolean supports(String command) {
         return "HISTORY".equals(command) || "CLEAR_HISTORY".equals(command) ||
             (command != null && DELETE.matcher(command).matches());

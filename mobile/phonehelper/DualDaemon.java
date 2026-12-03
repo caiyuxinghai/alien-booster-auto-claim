@@ -50,7 +50,7 @@ public final class DualDaemon {
     private static final int PORT = 34783;
     // The supervisor distinguishes an acknowledged restart from a crash.
     private static final int RESTART_EXIT = 75;
-    private static final String STATUS_PROTOCOL = "[0.14.2] ";
+    private static final String STATUS_PROTOCOL = "[0.14.5] ";
     private static final String TARGET = "com.etalien.booster";
     private static final String[] STORES = {"com.hihonor.appmarket", "com.android.vending", "com.hihonor.gamecenter"};
     private static final Pattern INSTALL_PRIVILEGE = Pattern.compile(
@@ -336,6 +336,7 @@ public final class DualDaemon {
     }
 
     private static void run(Mode requested, boolean noInstallGuard) {
+        TaskHistory.Status history = new TaskHistory.Status();
         String finalState = "DONE";
         String finalDetail = "本轮已核对所有选定账号";
         try {
@@ -355,7 +356,7 @@ public final class DualDaemon {
                 boolean complete;
                 String result = "";
                 try {
-                    result = runCycle(requested, selection, continuation, noInstallGuard);
+                    result = runCycle(requested, selection, continuation, noInstallGuard, history);
                     complete = true;
                 } catch (InstallChangedBeforeAd busy) {
                     if (requested.foreground) throw busy;
@@ -378,8 +379,8 @@ public final class DualDaemon {
                     break;
                 }
                 long delay = complete ? QUOTA_WAIT_MS : INCOMPLETE_WAIT_MS;
-                update("RUNNING", withProgress(selection, complete
-                    ? "已领满，15 分钟后再查额度" : "部分账号暂不可领，2 分钟后再查"));
+                update("WAITING", withProgress(selection, history.withWarning(complete
+                    ? "已领满，15 分钟后再查额度" : "部分账号暂不可领，2 分钟后再查")));
                 awaitNextCycle(requested, selection, delay);
                 continuation = true;
             }
@@ -391,12 +392,12 @@ public final class DualDaemon {
             finalDetail = sanitize(error.getMessage());
             System.out.println("DUAL_DIAG WORKER_FAILURE " + error.getClass().getSimpleName());
         } finally {
-            update(finalState, finalDetail);
+            update(finalState, history.withWarning(finalDetail));
         }
     }
 
     private static String runCycle(Mode requested, Selection selection, boolean continuation,
-                                   boolean noInstallGuard) throws Exception {
+                                   boolean noInstallGuard, TaskHistory.Status history) throws Exception {
         Lease lease = new Lease(selection.profiles, noInstallGuard);
         long startedAt = System.currentTimeMillis();
         long startClock = SystemClock.elapsedRealtime();
@@ -429,6 +430,10 @@ public final class DualDaemon {
                 @Override public void check() throws Exception {
                     checkStop();
                     lease.check(false);
+                }
+
+                @Override public boolean installGuardDisabled() {
+                    return lease.noInstallGuard;
                 }
 
                 @Override public boolean prepareAd() throws Exception {
@@ -482,15 +487,10 @@ public final class DualDaemon {
             for (Map.Entry<Integer,Integer> account : latest.entrySet()) {
                 gained += Math.max(0, account.getValue() - first.get(account.getKey()));
             }
-            try {
-                if (!restored || (outcome != null &&
-                    (!requested.continuous || gained > 0 || !"已领满".equals(outcome)))) {
-                    TaskHistory.add(startedAt, System.currentTimeMillis(), SystemClock.elapsedRealtime() - startClock,
-                        requested.name(), restored ? outcome : "未确认商店恢复", gained);
-                }
-            } catch (IOException persistError) {
-                System.out.println("DUAL_DIAG HISTORY_WRITE_FAILED");
-                if (restored) throw new IOException("任务结束，耗时记录保存失败");
+            if (!restored || (outcome != null &&
+                (!requested.continuous || gained > 0 || !"已领满".equals(outcome)))) {
+                history.record(startedAt, System.currentTimeMillis(), SystemClock.elapsedRealtime() - startClock,
+                    requested.name(), restored ? outcome : "未确认商店恢复", gained);
             }
             if (!restored) {
                 cleanupFailed = true;
@@ -663,6 +663,10 @@ public final class DualDaemon {
         if ((outside.user != 0 && !profiles.contains(outside.user)) ||
                 !pkg.matches("[a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+")) return false;
         String userId = Integer.toString(outside.user);
+        if (noInstallGuard && isHonorQuickAppLauncher(outside)) {
+            String system = shell(5, "pm", "list", "packages", "-s", "--user", userId, pkg);
+            return hasPackage(system, pkg);
+        }
         // Closing this chooser with its owning display does not select any external destination.
         boolean honorChooser = "com.hihonor.android.internal.app".equals(pkg) &&
             (".HwResolverActivity".equals(outside.activity) || (pkg + ".HwResolverActivity").equals(outside.activity));
@@ -680,6 +684,16 @@ public final class DualDaemon {
         if (explicit.find()) return explicit.group(1).matches("ignore|deny|default");
         return appOps.contains("No operations.") && Pattern.compile("(?m)^Default mode:[ \\t]*default\\b")
             .matcher(appOps).find();
+    }
+
+    // Only these system quick-app entry points were observed on the owned virtual display.
+    static boolean isHonorQuickAppLauncher(PhoneBatch.Outside outside) {
+        String pkg = "com.hihonor.quickengine";
+        if (outside.user != 0 || !pkg.equals(outside.packageName)) return false;
+        String activity = outside.activity.startsWith(".") ? pkg + outside.activity : outside.activity;
+        String launcher = pkg + ".activity.LauncherActivity$Launcher";
+        return (launcher + "0").equals(activity) || (launcher + "1").equals(activity) ||
+            (launcher + "2").equals(activity);
     }
 
     private static synchronized void update(String next, String message) {

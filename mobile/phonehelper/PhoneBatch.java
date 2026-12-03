@@ -29,6 +29,7 @@ final class PhoneBatch {
         void status(int owner, int clone, String detail);
         void check() throws Exception;
         default void accountProgress(Map<Integer, Integer> verified) {}
+        boolean installGuardDisabled();
         boolean prepareAd() throws Exception;
         void confirmAdProtection() throws Exception;
     }
@@ -74,9 +75,12 @@ final class PhoneBatch {
     private static final String CONTROLLER = "com.alienbooster.claimer";
     private static final String LAUNCHER = "com.hihonor.android.launcher";
     private static final int[] TOTALS = {9, 3, 9};
-    private static final List<String> INSTALLERS = Arrays.asList(
+    private static final List<String> STORES = Arrays.asList(
         "com.hihonor.appmarket", "com.hihonor.gamecenter", "com.huawei.appmarket",
-        "com.android.vending", "com.android.packageinstaller",
+        "com.android.vending"
+    );
+    private static final List<String> PACKAGE_INSTALLERS = Arrays.asList(
+        "com.android.packageinstaller",
         "com.google.android.packageinstaller", "com.hihonor.android.packageinstaller",
         "com.huawei.android.packageinstaller"
     );
@@ -416,7 +420,8 @@ final class PhoneBatch {
         if (displayId != 0 && physical != null && TARGET.equals(physical.packageName)) {
             throw new IOException("外星仔在主屏使用中，未操作");
         }
-        if (physical != null && INSTALLERS.contains(physical.packageName)) {
+        if (physical != null && blocksPhysicalInstallSurface(physical.packageName,
+                displayId == 0, control.installGuardDisabled())) {
             throw new IOException("主屏显示应用市场或安装器，已停止");
         }
         return screens;
@@ -431,7 +436,7 @@ final class PhoneBatch {
             if (!emptyOk) throw new Transient("虚拟屏焦点消失，未点击");
             return null;
         }
-        if (INSTALLERS.contains(virtual.packageName)) {
+        if (STORES.contains(virtual.packageName) || PACKAGE_INSTALLERS.contains(virtual.packageName)) {
             throw new IOException("虚拟屏显示应用市场或安装器，已停止");
         }
         if (!TARGET.equals(virtual.packageName)) throw new Outside(virtual.packageName, virtual.activity, virtual.user);
@@ -439,6 +444,10 @@ final class PhoneBatch {
             throw new IOException("虚拟屏账号与本轮目标不一致");
         }
         return virtual;
+    }
+
+    static boolean blocksPhysicalInstallSurface(String pkg, boolean foreground, boolean installGuardDisabled) {
+        return PACKAGE_INSTALLERS.contains(pkg) || (STORES.contains(pkg) && (foreground || !installGuardDisabled));
     }
 
     private Focus checkedForeground(Focus focus, Integer user, boolean emptyOk) throws IOException {
@@ -540,10 +549,10 @@ final class PhoneBatch {
                 } else if (fraction.matches() && Integer.parseInt(fraction.group(2)) == cap) {
                     stages[i] = Integer.parseInt(fraction.group(1));
                 } else {
-                    throw new IOException("阶段状态无法核实");
+                    throw new AccountProblem("阶段状态无法核实");
                 }
                 if (stages[i] > cap || (stages[i] > 0 && !allPriorComplete)) {
-                    throw new IOException("阶段进度顺序或数量不一致");
+                    throw new AccountProblem("阶段进度顺序或数量不一致");
                 }
                 allPriorComplete &= stages[i] == cap;
             }
