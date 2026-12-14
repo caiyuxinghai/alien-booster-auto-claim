@@ -50,7 +50,7 @@ public final class DualDaemon {
     private static final int PORT = 34783;
     // The supervisor distinguishes an acknowledged restart from a crash.
     private static final int RESTART_EXIT = 75;
-    private static final String STATUS_PROTOCOL = "[0.14.5] ";
+    private static final String STATUS_PROTOCOL = "[0.14.6] ";
     private static final String TARGET = "com.etalien.booster";
     private static final String[] STORES = {"com.hihonor.appmarket", "com.android.vending", "com.hihonor.gamecenter"};
     private static final Pattern INSTALL_PRIVILEGE = Pattern.compile(
@@ -358,6 +358,10 @@ public final class DualDaemon {
                 try {
                     result = runCycle(requested, selection, continuation, noInstallGuard, history);
                     complete = true;
+                } catch (PhoneBatch.Locked locked) {
+                    if (requested.foreground || requested.trial()) throw locked;
+                    awaitUnlock(requested, selection);
+                    continue;
                 } catch (InstallChangedBeforeAd busy) {
                     if (requested.foreground) throw busy;
                     update("WAITING", withProgress(selection, "等待已有应用更新结束，可暂停"));
@@ -398,6 +402,7 @@ public final class DualDaemon {
 
     private static String runCycle(Mode requested, Selection selection, boolean continuation,
                                    boolean noInstallGuard, TaskHistory.Status history) throws Exception {
+        history.resetRound();
         Lease lease = new Lease(selection.profiles, noInstallGuard);
         long startedAt = System.currentTimeMillis();
         long startClock = SystemClock.elapsedRealtime();
@@ -430,6 +435,14 @@ public final class DualDaemon {
                 @Override public void check() throws Exception {
                     checkStop();
                     lease.check(false);
+                }
+
+                @Override public void visit(int user, long millis) {
+                    history.visit(user, millis);
+                }
+
+                @Override public void retry(String reason) {
+                    history.retry(reason);
                 }
 
                 @Override public boolean installGuardDisabled() {
@@ -490,13 +503,29 @@ public final class DualDaemon {
             if (!restored || (outcome != null &&
                 (!requested.continuous || gained > 0 || !"已领满".equals(outcome)))) {
                 history.record(startedAt, System.currentTimeMillis(), SystemClock.elapsedRealtime() - startClock,
-                    requested.name(), restored ? outcome : "未确认商店恢复", gained);
+                    requested.name(), restored ? outcome : "未确认商店恢复", gained, first, latest);
             }
             if (!restored) {
                 cleanupFailed = true;
                 throw new IOException("未确认商店已恢复，请重新接入后台助手");
             }
         }
+    }
+
+    private static void awaitUnlock(Mode requested, Selection selection) throws Exception {
+        update("WAITING", withProgress(selection, "已释放虚拟屏，解锁后自动继续，可点暂停取消"));
+        long deadline = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(30);
+        while (SystemClock.elapsedRealtime() < deadline) {
+            awaitNextCycle(requested, selection, 5000);
+            if (!shell(5, "dumpsys", "power").contains("mWakefulness=Awake")) continue;
+            if (keyguardDismissed(shell(5, "dumpsys", "window", "policy"))) return;
+        }
+        throw new IOException("等待解锁超过 30 分钟，已暂停");
+    }
+
+    static boolean keyguardDismissed(String policy) {
+        return Pattern.compile("(?m)^\\s*showing=false[ \\t]*$").matcher(policy).find()
+            && !Pattern.compile("(?m)^\\s*showing=true[ \\t]*$").matcher(policy).find();
     }
 
     private static void awaitNetwork(Mode requested, Selection selection) throws Exception {
@@ -620,20 +649,39 @@ public final class DualDaemon {
     }
 
     private static void runBackground(Lease lease, PhoneBatch.Control control, List<Integer> profiles) throws Exception {
+        List<Integer> active = new ArrayList<>(profiles);
+        Map<Integer, Integer> interruptedAt = new TreeMap<>();
         int lastTotal = -1;
         int noProgress = 0;
         int rotate = 0;
         for (;;) {
             try (Screen screen = new Screen()) {
-                PhoneBatch.runProfiles(screen.id(), control, profiles, rotate, false);
+                PhoneBatch.runProfiles(screen.id(), control, active, rotate, false);
+                if (active.size() != profiles.size()) {
+                    throw new PhoneBatch.Incomplete("其他账号已核对，分身反复跳转荣耀账号页面，稍后可继续");
+                }
                 return;
             } catch (PhoneBatch.Outside | PhoneBatch.Transient interruption) {
                 checkStop();
+                int next = (rotate + 1) % active.size();
+                String cause = "虚拟屏中断";
                 if (interruption instanceof PhoneBatch.Outside) {
                     PhoneBatch.Outside outside = (PhoneBatch.Outside) interruption;
                     System.out.println("DUAL_DIAG VIRTUAL_OUTSIDE u" + outside.user + " " +
                         outside.packageName + "/" + outside.activity);
-                    if (!canRecoverFrom(outside, profiles, lease.noInstallGuard)) {
+                    if (lease.noInstallGuard && isHonorAccountPage(outside, active)) {
+                        cause = "分身跳转荣耀账号页面";
+                        int count = progress.getOrDefault(outside.user, -1);
+                        Integer previous = interruptedAt.put(outside.user, count);
+                        int index = active.indexOf(outside.user);
+                        if (previous != null && previous == count) {
+                            active.remove(index);
+                            if (active.isEmpty()) throw new PhoneBatch.Incomplete(cause + "，本轮暂缓");
+                            next = index % active.size();
+                        } else {
+                            next = (index + 1) % active.size();
+                        }
+                    } else if (!canRecoverFrom(outside, active, lease.noInstallGuard)) {
                         throw new IOException(lease.noInstallGuard
                             ? "广告跳到无法核实的系统窗口，已暂停"
                             : "广告跳到系统窗口或有安装权限的应用，已暂停");
@@ -647,13 +695,22 @@ public final class DualDaemon {
                 if (noProgress >= 3) {
                     throw new IOException("重建虚拟屏后连续未推进，请稍后点「开始 / 继续」");
                 }
-                rotate = (rotate + 1) % profiles.size();
-                String retry = profiles.size() > 1 ? "核对另一账号" :
-                    profiles.get(0) == 0 ? "重新核对主号" : "重新核对领取进度";
-                update("RUNNING", "虚拟屏中断，正在重建并" + retry);
+                control.retry(cause);
+                rotate = next;
+                String retry = active.size() > 1 ? "核对另一账号" :
+                    active.get(0) == 0 ? "重新核对主号" : "重新核对领取进度";
+                update("RUNNING", cause + "，正在重建并" + retry);
                 SystemClock.sleep(900);
             }
         }
+    }
+
+    static boolean isHonorAccountPage(PhoneBatch.Outside window, List<Integer> active) throws IOException {
+        if (window.user != 128 || !active.contains(window.user) ||
+            !"com.hihonor.id".equals(window.packageName) ||
+            !"com.hihonor.iap.core.ui.activity.IapWebActivity".equals(window.activity)) return false;
+        return hasPackage(shell(5, "pm", "list", "packages", "-s", "--user", "128", window.packageName),
+            window.packageName);
     }
 
     // The old owned display has already closed. These checks never open the foreign app.
@@ -862,7 +919,11 @@ public final class DualDaemon {
                 touch(base + ".market-stop");
                 long deadline = SystemClock.elapsedRealtime() + 40_000;
                 while (SystemClock.elapsedRealtime() < deadline) {
-                    if (new File(base + ".market-restored").isFile()) return true;
+                    File restored = new File(base + ".market-restored");
+                    if (restored.isFile()) {
+                        if (!restored.delete()) System.out.println("DUAL_DIAG RESTORED_MARKER_RETAINED");
+                        return true;
+                    }
                     SystemClock.sleep(200);
                 }
             } catch (IOException ignored) {}

@@ -19,6 +19,7 @@ import android.text.format.DateFormat
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -92,6 +93,7 @@ class MainActivity : Activity() {
     private var polling = false
     private var commanding = false
     private var maybeActive = false
+    private var assistantVisible = false
     private var activeMode = BackgroundClient.Mode.BACKGROUND
     private var feedback: String? = null
     private var historyVersion = 0
@@ -148,12 +150,15 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        assistantVisible = true
         handler.removeCallbacks(refresh)
         handler.post(refresh)
         if (tab == Tab.HISTORY) loadHistory()
     }
 
     override fun onPause() {
+        assistantVisible = false
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         handler.removeCallbacks(refresh)
         super.onPause()
     }
@@ -242,6 +247,13 @@ class MainActivity : Activity() {
         connectivity.addView(network, row(height = 48))
         connectivity.addView(label("关闭时仅在 Wi-Fi 下观看。", 13, muted))
         body.addView(connectivity)
+        val display = card()
+        display.addView(toggle("领取时保持亮屏", RunPrefs.keepScreenOn(this)) { enabled ->
+            RunPrefs.setKeepScreenOn(this, enabled)
+            render()
+        }, row(height = 48))
+        display.addView(label("仅在领取助手位于前台并正在领取时生效。切出、等待或暂停后恢复系统休眠设置。", 13, muted))
+        body.addView(display, row(top = 12))
         val protection = card()
         protection.addView(toggle("关闭下载安装保护", RunPrefs.installGuardDisabled(this)) { disabled ->
             RunPrefs.setInstallGuardDisabled(this, disabled)
@@ -880,6 +892,12 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        val running = localRunning || (helperError == null && snapshot?.state == BackgroundClient.State.RUNNING)
+        val keepOn = assistantVisible && running && RunPrefs.keepScreenOn(this)
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if (keepOn != ((window.attributes.flags and flag) != 0)) {
+            if (keepOn) window.addFlags(flag) else window.clearFlags(flag)
+        }
         if (tab == Tab.SETTINGS) renderSettings()
         if (tab != Tab.CLAIM) return
         select(fullEngine, !localMode)

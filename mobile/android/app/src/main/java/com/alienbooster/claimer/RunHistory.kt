@@ -172,10 +172,47 @@ internal object RunHistory {
                 "CONTINUOUS_FOREGROUND", "CONTINUOUS_FOREGROUN" -> "主屏持续观看"
                 else -> rawMode
             }
-            return RunRecord(id, started, end, elapsed, clean(mode, 20),
-                clean(row.optString("reason"), 100), gained, local)
+            val reason = clean(row.optString("reason"), 100)
+            val details = if (local) reason else describeStats(reason, row.optJSONObject("stats"))
+            return RunRecord(id, started, end, elapsed, clean(mode, 20), details, gained, local)
         } catch (error: JSONException) {
             throw IOException("领取记录字段缺失", error)
+        }
+    }
+
+    private fun describeStats(reason: String, stats: JSONObject?): String {
+        if (stats == null) return reason
+        return buildString {
+            append(reason)
+            val accounts = stats.optJSONArray("accounts")
+            if (accounts != null) {
+                for (index in 0 until accounts.length()) {
+                    val account = accounts.optJSONObject(index) ?: continue
+                    val user = account.optInt("user", -1)
+                    val millis = account.optLong("elapsed", -1)
+                    if (user < 0 || millis < 0) continue
+                    val seconds = millis / 1000
+                    append(if (user == 0) "\n主号" else "\n分身 $user")
+                    append(" · ${seconds / 60}分${seconds % 60}秒")
+                    val gained = account.optInt("gained", -1)
+                    append(if (gained >= 0) " · 新增 ${gained} 条" else " · 进度未核实")
+                }
+            }
+            val total = stats.optInt("retryCount", 0)
+            if (total > 0) {
+                append("\n重试 ${total} 次")
+                val retries = stats.optJSONObject("retries")
+                var remaining = total
+                if (retries != null) {
+                    for (key in retries.keys()) {
+                        val count = retries.optInt(key, 0)
+                        if (count <= 0 || key.isBlank()) continue
+                        append(" · ${clean(key, 40)} ×$count")
+                        remaining -= count
+                    }
+                }
+                if (remaining > 0) append(" · 其他 ×$remaining")
+            }
         }
     }
 

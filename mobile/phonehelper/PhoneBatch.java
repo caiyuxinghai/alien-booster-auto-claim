@@ -30,6 +30,8 @@ final class PhoneBatch {
         void check() throws Exception;
         default void accountProgress(Map<Integer, Integer> verified) {}
         boolean installGuardDisabled();
+        void visit(int user, long millis);
+        void retry(String reason);
         boolean prepareAd() throws Exception;
         void confirmAdProtection() throws Exception;
     }
@@ -53,6 +55,10 @@ final class PhoneBatch {
     }
 
     /** At least one account needs another attempt; no security or device error is retried here. */
+    static final class Locked extends IOException {
+        Locked() { super("检测到主屏锁定，已暂停"); }
+    }
+
     static final class Incomplete extends IOException {
         Incomplete(String message) { super(message); }
     }
@@ -211,6 +217,7 @@ final class PhoneBatch {
                 } catch (AccountProblem unavailable) {
                     account.failedVisits++;
                     account.lastIssue = unavailable.getMessage();
+                    if (account.eligible()) control.retry(account.label + account.lastIssue);
                     status(account.label + "：" + account.lastIssue
                         + (account.eligible() ? "，稍后再核对" : "，本次暂缓"));
                 }
@@ -230,6 +237,15 @@ final class PhoneBatch {
     }
 
     private boolean visitAccount(Account account, int maxAttempts) throws Exception {
+        long started = now();
+        try {
+            return collect(account, maxAttempts);
+        } finally {
+            control.visit(account.user, now() - started);
+        }
+    }
+
+    private boolean collect(Account account, int maxAttempts) throws Exception {
         int user = account.user;
         String label = account.label;
         status("正在核对" + label + "实际进度");
@@ -400,7 +416,7 @@ final class PhoneBatch {
             }
             if (current == 0) {
                 if (LOCKED.matcher(line).find() || LOCK_WINDOW.matcher(line).find()) {
-                    throw new IOException("检测到主屏锁定，已暂停");
+                    throw new Locked();
                 }
                 if (displayId != 0 && FOCUSED_TARGET.matcher(line).find()) {
                     throw new IOException("外星仔正在占用主屏，未操作");

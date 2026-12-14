@@ -8,6 +8,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.util.Collections;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -25,13 +28,50 @@ final class TaskHistory {
     /** Keeps history persistence failures from replacing the collection result. */
     static final class Status {
         private boolean writeFailed;
+        private final Map<Integer, Long> visits = new TreeMap<>();
+        private final Map<String, Integer> retries = new TreeMap<>();
+        private int retryCount;
+
+        void visit(int user, long millis) {
+            visits.merge(user, Math.max(0L, millis), Long::sum);
+        }
+
+        void retry(String reason) {
+            retryCount++;
+            String key = label(reason, 40);
+            if (retries.size() < 4 || retries.containsKey(key)) retries.merge(key, 1, Integer::sum);
+        }
+
+        void resetRound() {
+            visits.clear();
+            retries.clear();
+            retryCount = 0;
+        }
 
         void record(long started, long end, long elapsed, String mode, String reason, int gained) {
+            record(started, end, elapsed, mode, reason, gained, Collections.emptyMap(), Collections.emptyMap());
+        }
+
+        void record(long started, long end, long elapsed, String mode, String reason, int gained,
+                    Map<Integer, Integer> first, Map<Integer, Integer> latest) {
             try {
-                TaskHistory.add(started, end, elapsed, mode, reason, gained);
-            } catch (IOException error) {
+                JSONArray accounts = new JSONArray();
+                for (Map.Entry<Integer, Long> visit : visits.entrySet()) {
+                    int user = visit.getKey();
+                    JSONObject account = new JSONObject().put("user", user).put("elapsed", visit.getValue());
+                    if (first.containsKey(user) && latest.containsKey(user)) {
+                        account.put("gained", Math.max(0, latest.get(user) - first.get(user)));
+                    }
+                    accounts.put(account);
+                }
+                JSONObject stats = new JSONObject().put("accounts", accounts).put("retryCount", retryCount)
+                    .put("retries", new JSONObject(retries));
+                TaskHistory.add(started, end, elapsed, mode, reason, gained, stats);
+            } catch (IOException | JSONException error) {
                 writeFailed = true;
                 System.out.println("DUAL_DIAG HISTORY_WRITE_FAILED");
+            } finally {
+                resetRound();
             }
         }
 
@@ -45,8 +85,8 @@ final class TaskHistory {
             (command != null && DELETE.matcher(command).matches());
     }
 
-    static synchronized void add(long started, long end, long elapsed, String mode, String reason,
-                                 int gained) throws IOException {
+    private static synchronized void add(long started, long end, long elapsed, String mode, String reason,
+                                         int gained, JSONObject stats) throws IOException {
         if (started <= 0 || end <= 0 || elapsed < 0 || gained < 0) {
             throw new IOException("记录的时间或计数无效");
         }
@@ -54,11 +94,15 @@ final class TaskHistory {
             JSONObject record = new JSONObject()
                 .put("id", UUID.randomUUID().toString()).put("started", started).put("end", end)
                 .put("elapsed", elapsed).put("mode", label(mode, 32)).put("reason", label(reason, 100))
-                .put("gained", gained);
+                .put("gained", gained).put("stats", stats);
             JSONArray previous = read();
             JSONArray next = new JSONArray().put(record);
+            int size = next.toString().getBytes(StandardCharsets.UTF_8).length;
             for (int i = 0; i < previous.length() && next.length() < MAX_RECORDS; i++) {
-                next.put(previous.getJSONObject(i));
+                JSONObject old = previous.getJSONObject(i);
+                size += 1 + old.toString().getBytes(StandardCharsets.UTF_8).length;
+                if (size > MAX_BYTES) break;
+                next.put(old);
             }
             write(next);
         } catch (JSONException invalid) {

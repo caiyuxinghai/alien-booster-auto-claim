@@ -7,6 +7,12 @@ import android.net.NetworkCapabilities
 internal object RunPrefs {
     private fun prefs(c: Context) = c.getSharedPreferences("run_settings", Context.MODE_PRIVATE)
 
+    fun keepScreenOn(c: Context) = prefs(c).getBoolean("keep_screen_on", false)
+
+    fun setKeepScreenOn(c: Context, enabled: Boolean) {
+        prefs(c).edit().putBoolean("keep_screen_on", enabled).apply()
+    }
+
     fun installGuardDisabled(c: Context) = prefs(c).getBoolean("disable_install_guard", false)
 
     fun setInstallGuardDisabled(c: Context, disabled: Boolean) {
