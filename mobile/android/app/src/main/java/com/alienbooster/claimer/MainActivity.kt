@@ -4,6 +4,8 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.TimePickerDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -84,6 +86,16 @@ class MainActivity : Activity() {
     private lateinit var restartAssistant: Button
     private lateinit var restartStatus: TextView
     private lateinit var phonePairStatus: TextView
+    private val adaptationButtons = mutableMapOf<RunPrefs.Compatibility, Button>()
+    private lateinit var deviceSummary: TextView
+    private lateinit var deviceCheck: Button
+    private lateinit var checkResult: TextView
+    private lateinit var copyReport: Button
+    private lateinit var accessibilityFallback: Button
+    private var deviceReport: DeviceReport? = null
+    private var checkError: String? = null
+    private var checkingDevice = false
+    private var targetInstalled = false
     private var snapshot: BackgroundClient.Status? = null
     private val restoringIcons get() = helperError == null && snapshot?.state == BackgroundClient.State.RECOVERING
     private var restoreFeedback: String? = null
@@ -129,7 +141,8 @@ class MainActivity : Activity() {
         window.statusBarColor = bg
         window.navigationBarColor = bg
         foreground = uiPrefs.getBoolean("foreground", false)
-        scope = runCatching { Scope.valueOf(uiPrefs.getString("scope", null) ?: "DUAL") }.getOrDefault(Scope.DUAL)
+        val defaultScope = if (RunPrefs.honorMode(this)) Scope.DUAL else Scope.SOLO
+        scope = Scope.entries.firstOrNull { it.name == uiPrefs.getString("scope", null) } ?: defaultScope
         val shell = column().apply {
             setBackgroundColor(bg)
             setPadding(dp(18), dp(12), dp(18), 0)
@@ -150,6 +163,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        refreshTarget()
         assistantVisible = true
         handler.removeCallbacks(refresh)
         handler.post(refresh)
@@ -234,9 +248,50 @@ class MainActivity : Activity() {
             }
         }
         body.addView(trial, row(top = 6))
+        body.addView(button("设备适配与检测", inactive, ink).apply {
+            setOnClickListener { selectTab(Tab.SETTINGS) }
+        }, row(height = 44, top = 10))
     }
 
     private fun buildSettings(body: LinearLayout) {
+        val compatibility = card()
+        compatibility.addView(label("设备适配", 14, accent, true))
+        val choices = strip()
+        RunPrefs.Compatibility.entries.forEach { choice ->
+            adaptationButtons[choice] = chip(choices, choice.label) {
+                RunPrefs.setCompatibility(this, choice)
+                render()
+            }
+        }
+        compatibility.addView(choices, row(top = 8))
+        deviceSummary = label("", 13, muted)
+        compatibility.addView(deviceSummary, row(top = 10))
+        deviceCheck = button("检测本机", inactive, ink).apply {
+            setOnClickListener { checkCompatibility() }
+        }
+        val checks = strip()
+        checks.addView(deviceCheck, LinearLayout.LayoutParams(0, dp(46), 1f))
+        copyReport = button("复制检测结果", inactive, ink).apply {
+            setOnClickListener {
+                val report = "外星仔领时长 0.15.0\n" + deviceSummary.text + "\n" + checkResult.text
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("设备适配", report))
+                toast("已复制设备和兼容性信息")
+            }
+        }
+        checks.addView(copyReport, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginStart = dp(6) })
+        compatibility.addView(checks, row(top = 10))
+        checkResult = label("", 13, muted)
+        compatibility.addView(checkResult, row(top = 8))
+        accessibilityFallback = button("使用无障碍主屏", inactive, ink).apply {
+            setOnClickListener {
+                selectEngine(true)
+                if (localMode) selectTab(Tab.CLAIM)
+            }
+        }
+        compatibility.addView(accessibilityFallback, row(height = 46, top = 8))
+        body.addView(compatibility, row(bottom = 12))
+
         val connectivity = card()
         connectivity.addView(label("播放网络", 14, accent, true))
         network = toggle("允许使用移动数据", RunPrefs.allowMobile(this)) { on ->
@@ -303,7 +358,7 @@ class MainActivity : Activity() {
             setOnClickListener { restoreStoreIcons() }
         }
         maintenance.addView(restoreIcons, row(height = 48, top = 6))
-        maintenance.addView(label("按保护记录恢复商店显示。图标位置由荣耀桌面安排，移位后可长按拖回。", 13, muted), row(top = 8))
+        maintenance.addView(label("按保护记录恢复商店显示。图标位置由系统桌面安排，移位后可长按拖回。", 13, muted), row(top = 8))
         restoreStatus = label("", 13, muted)
         maintenance.addView(restoreStatus, row(top = 8))
         restartAssistant = button("重启助手", inactive, ink).apply {
@@ -317,6 +372,10 @@ class MainActivity : Activity() {
 
     private fun showPhonePairing() {
         if (commanding) return
+        if (Build.VERSION.SDK_INT < 31) {
+            toast("完整助手需要 Android 12 或更新版本，请使用无障碍主屏")
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle("手机无线配对")
             .setMessage("打开开发者选项里的无线调试，选择「使用配对码配对设备」。然后下拉通知栏，在本 App 的配对通知里填写六位码。")
@@ -511,7 +570,73 @@ class MainActivity : Activity() {
         runCatching { RunSchedule.refresh(this) }.onFailure { toast("定时设置已保存，系统暂未完成排程") }
     }
 
+    private fun refreshTarget() {
+        targetInstalled = runCatching {
+            packageManager.getApplicationInfo("com.etalien.booster", 0).enabled
+        }.getOrDefault(false)
+    }
+
+    private fun checkCompatibility() {
+        if (checkingDevice || commanding || localRunning || maybeActive || restoringIcons || pendingRestart != null) return
+        refreshTarget()
+        deviceReport = null
+        checkError = null
+        if (Build.VERSION.SDK_INT < 31) {
+            renderSettings()
+            return
+        }
+        checkingDevice = true
+        renderSettings()
+        client.request(BackgroundClient.Command.STATUS) { status ->
+            if (isDestroyed) return@request
+            applyResult(status)
+            if (status !is BackgroundClient.Result.Ready || maybeActive || restoringIcons ||
+                status.status.state == BackgroundClient.State.RESTARTING || localRunning) {
+                checkingDevice = false
+                checkError = (status as? BackgroundClient.Result.Failed)?.message ?: "任务结束后可重新检测"
+                render()
+                return@request
+            }
+            client.checkDevice { result ->
+                if (isDestroyed) return@checkDevice
+                checkingDevice = false
+                deviceReport = result.getOrNull()
+                checkError = result.exceptionOrNull()?.message
+                render()
+            }
+        }
+    }
+
+    private fun renderCompatibility() {
+        val current = RunPrefs.compatibility(this)
+        val honor = RunPrefs.honorMode(this)
+        val idle = !checkingDevice && !commanding && !maybeActive && !localRunning &&
+            !restoringIcons && pendingRestart == null
+        adaptationButtons.forEach { (choice, button) ->
+            select(button, choice == current)
+            button.isEnabled = idle
+        }
+        val path = if (honor) "荣耀专用 · 分身 128" else "通用 · 自动查找分身"
+        val target = if (targetInstalled) "外星仔已启用" else "主空间未找到可用的外星仔"
+        val access = if (AdAccessibilityService.instance != null) "无障碍已连接" else "无障碍未连接"
+        deviceSummary.showText("${Build.MODEL} · Android ${Build.VERSION.RELEASE}\n$path\n$target · $access")
+        deviceCheck.isEnabled = idle
+        copyReport.isEnabled = !checkingDevice
+        deviceCheck.showText(if (checkingDevice) "正在检测…" else "检测本机")
+        val live = helperError == null && snapshot != null
+        checkResult.showText(when {
+            Build.VERSION.SDK_INT < 31 -> "完整助手需要 Android 12 或更新版本，可使用无障碍主屏。"
+            checkingDevice -> "正在检查账号空间、窗口工具和虚拟屏…"
+            checkError != null -> checkError!!
+            !live -> "完整助手连接后可检测分身和虚拟屏。也可直接使用无障碍主屏领取主号。"
+            else -> deviceReport?.describe(honor) ?: "检测会短暂创建空白虚拟屏。实际领取进度在开始后核对。"
+        })
+        accessibilityFallback.isEnabled = idle
+        accessibilityFallback.visibility = if (localMode) View.GONE else View.VISIBLE
+    }
+
     private fun renderSettings() {
+        renderCompatibility()
         phonePairStatus.showText(if (PhoneHelperBootstrap.isPaired(this)) "手机已配对" else "首次使用需在手机上配对一次")
         scheduleHint.showText(if (localMode) "到点领取主号。请保持亮屏解锁，并停留在桌面或领取页。"
             else "到点尝试在后台领取全部账号，遵循上面的网络设置。")
@@ -635,6 +760,11 @@ class MainActivity : Activity() {
     }
 
     private fun selectEngine(local: Boolean) {
+        if (checkingDevice) { toast("正在检测设备，请稍候"); return }
+        if (!local && Build.VERSION.SDK_INT < 31) {
+            toast("完整助手需要 Android 12 或更新版本")
+            return
+        }
         if (local == localMode) { render(); return }
         if (commanding || pendingRestart != null) { toast("正在处理，请稍候"); return }
         if (maybeActive || localRunning) {
@@ -679,6 +809,7 @@ class MainActivity : Activity() {
 
     private fun startSelected() {
         feedback = null
+        if (checkingDevice) { toast("请等待设备检测完成"); return }
         if (commanding) { toast("正在处理，请稍候"); return }
         if (pendingRestart != null) { toast("正在等待后台助手重新连接"); return }
         if (restoringIcons) { toast("正在恢复商店图标，请稍候"); return }
@@ -689,6 +820,11 @@ class MainActivity : Activity() {
             return
         }
         if (localMode) { startAccessibilitySelected(); return }
+        if (Build.VERSION.SDK_INT < 31) {
+            feedback = "当前系统请使用无障碍主屏"
+            render()
+            return
+        }
         val desired = command()
         commanding = true
         render()
@@ -867,6 +1003,10 @@ class MainActivity : Activity() {
         val previous = maybeActive
         when (result) {
             is BackgroundClient.Result.Ready -> {
+                if (snapshot?.instanceId != result.status.instanceId) {
+                    deviceReport = null
+                    checkError = null
+                }
                 if (result.status.state in restoreStates && snapshot?.state != result.status.state) {
                     restoreFeedback = null
                 }

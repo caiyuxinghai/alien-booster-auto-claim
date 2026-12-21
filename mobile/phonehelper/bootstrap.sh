@@ -7,6 +7,11 @@ id=$1
 case "$id" in ''|*[!0-9a-f]*) exit 2;; esac
 [ "${#id}" = 32 ] || exit 2
 
+[ "$(id -u)" = 2000 ] || { echo FAIL_UNSUPPORTED; exit 1; }
+[ "$(am get-current-user 2>/dev/null)" = 0 ] || { echo FAIL_OWNER; exit 1; }
+for tool in app_process setsid toybox stat ps awk; do
+  command -v "$tool" >/dev/null 2>&1 || { echo FAIL_UNSUPPORTED; exit 1; }
+done
 d=/data/local/tmp/codex-dual
 stage="$d/mobile-$id"
 [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c '%a %u' "$d")" = '700 2000' ] || exit 2
@@ -20,10 +25,16 @@ toybox flock -n 0 <&9 || { echo FAIL_BUSY; exit 1; }
 
 helper_pids() (
   set -o pipefail
-  ps -A -o USER,PID,ARGS | awk '$1 == "shell" && $2 ~ /^[0-9]+$/ &&
-    $3 ~ /(^|\/)app_process(32|64)?$/ && $4 == "/" && $5 == "DualDaemon" && NF == 5 {print $2}'
+  ps -A -o USER,PID,ARGS | awk -v self="$$" '
+    ($1 == "shell" || $1 == "2000") && $2 == self && NF >= 3 {found=1}
+    ($1 == "shell" || $1 == "2000") && $2 ~ /^[0-9]+$/ &&
+    $3 ~ /(^|\/)app_process(32|64)?$/ && $4 == "/" && $5 == "DualDaemon" && NF == 5 {print $2}
+    END {exit !found}'
 )
-alive() { [ -n "$(helper_pids)" ]; }
+alive() {
+  current=$(helper_pids) || { echo FAIL_STATE_UNKNOWN; exit 1; }
+  [ -n "$current" ]
+}
 
 run-as com.alienbooster.claimer cat files/dual.token >"$stage/token" 2>/dev/null || {
   echo FAIL_APP_AUTH
@@ -34,7 +45,7 @@ run-as com.alienbooster.claimer cat files/dual.token >"$stage/token" 2>/dev/null
   exit 1
 }
 
-old=$(helper_pids) || exit 1
+old=$(helper_pids) || { echo FAIL_STATE_UNKNOWN; exit 1; }
 if [ -n "$old" ]; then
   case "$old" in *[!0-9]*) echo FAIL_BUSY; exit 1;; esac
   exec 8>>market.lock
@@ -45,7 +56,8 @@ if [ -n "$old" ]; then
   for marker in session-*.market-ready session-*.market-journal session-*.market-journal.tmp; do
     [ ! -e "$marker" ] && [ ! -L "$marker" ] || { echo FAIL_BUSY; exit 1; }
   done
-  [ "$(helper_pids)" = "$old" ] || { echo FAIL_BUSY; exit 1; }
+  current=$(helper_pids) || { echo FAIL_STATE_UNKNOWN; exit 1; }
+  [ "$current" = "$old" ] || { echo FAIL_BUSY; exit 1; }
   printf '%s\n' "invalid-$id" >"$stage/generation"
   mv -f "$stage/generation" generation
   kill -TERM "$old"
@@ -55,7 +67,7 @@ if [ -n "$old" ]; then
     [ "$i" -lt 25 ] || { echo FAIL_BUSY; exit 1; }
     sleep 0.2
   done
-  [ -z "$(helper_pids)" ] || { echo FAIL_BUSY; exit 1; }
+  if alive; then echo FAIL_BUSY; exit 1; fi
   exec 8>&-
 fi
 

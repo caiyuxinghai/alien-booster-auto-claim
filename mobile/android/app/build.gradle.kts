@@ -9,8 +9,8 @@ android {
         applicationId = "com.alienbooster.claimer"
         minSdk = 26
         targetSdk = 34
-        versionCode = 59
-        versionName = "0.14.6"
+        versionCode = 61
+        versionName = "0.15.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -45,7 +45,7 @@ val packagePhoneHelper by tasks.registering {
         }
         exec {
             executable = jdk.resolve("java$suffix").path
-            args("-cp", d8.path, "com.android.tools.r8.D8", "--min-api", "34", "--lib", platform.path)
+            args("-cp", d8.path, "com.android.tools.r8.D8", "--min-api", "31", "--lib", platform.path)
             args("--output", output.resolve("dual-helper.jar").path)
             args(classes.walkTopDown().filter { it.extension == "class" }.sortedBy { it.path }.map { it.path }.toList())
         }

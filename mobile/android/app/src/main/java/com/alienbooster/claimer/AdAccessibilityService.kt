@@ -8,6 +8,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.os.Build
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.Intent
 import android.graphics.Path
@@ -28,6 +29,8 @@ import java.util.Locale
 class AdAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private var active = false
+    private var honorMode = false
+    private var settingsPackage = "com.android.settings"
     private var noInstallGuard = false
     private var generation = 0
     private var sessionLimit = 21
@@ -83,7 +86,7 @@ class AdAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!active || noInstallGuard || event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         if (event.packageName?.toString() !in installSurfaces) return
-        val root = rootInActiveWindow ?: return
+        val root = readRoot() ?: return
         val packageName = root.packageName?.toString()
         root.recycle()
         if (packageName in installSurfaces) stopForInstallSurface()
@@ -98,10 +101,22 @@ class AdAccessibilityService : AccessibilityService() {
     }
 
     fun canStartFromDashboardOrLauncher(): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = readRoot() ?: return false
         val currentPackage = root.packageName?.toString().orEmpty()
         root.recycle()
-        return currentPackage == packageName || currentPackage in launcherPackages
+        if (currentPackage == packageName || currentPackage in launcherPackages) return true
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val launcher = home.resolveActivity(packageManager)?.packageName
+        return launcher != "android" && currentPackage == launcher
+    }
+
+    // OEM accessibility implementations can invalidate the root while switching windows.
+    private fun readRoot(): AccessibilityNodeInfo? = try {
+        rootInActiveWindow
+    } catch (_: IllegalStateException) {
+        null
+    } catch (_: SecurityException) {
+        null
     }
 
     /** Re-read actual progress; a saved pending ad is reconciled before another is started. */
@@ -125,6 +140,7 @@ class AdAccessibilityService : AccessibilityService() {
             return
         }
         generation++
+        honorMode = RunPrefs.honorMode(this)
         noInstallGuard = RunPrefs.installGuardDisabled(this)
         active = true
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
@@ -159,7 +175,7 @@ class AdAccessibilityService : AccessibilityService() {
         if (pending && adSeen) adOpenedAt = watchStarted
         SoloStore.update(this, running = true)
         status(if (pending) "继续上次流程，核对实际进度" else "正在打开外星仔")
-        val root = rootInActiveWindow
+        val root = readRoot()
         val alreadyTarget = root?.packageName?.toString() == TARGET
         root?.recycle()
         if (!alreadyTarget) {
@@ -207,7 +223,7 @@ class AdAccessibilityService : AccessibilityService() {
         if (km.isKeyguardLocked) { pauseRun("手机已锁屏，解锁后点继续"); return }
         if (!RunPrefs.networkAllowed(this)) { pauseRun(RunPrefs.networkReason(this)); return }
         if (now() - startedAt > 3 * 60 * 60_000L) { pauseRun("本次运行时间较长，已暂停"); return }
-        val root = rootInActiveWindow
+        val root = readRoot()
         if (root == null) {
             if (noScreenAt == 0L) noScreenAt = now()
             if (now() - noScreenAt > 12_000) pauseRun("读不到当前界面，请回到外星仔后点继续")
@@ -220,8 +236,8 @@ class AdAccessibilityService : AccessibilityService() {
             return
         }
         val nodes = mutableListOf<AccessibilityNodeInfo>()
-        collect(root, nodes, 0)
         try {
+            collect(root, nodes, 0)
             val pkg = root.packageName?.toString().orEmpty()
             if (pkg == "com.hihonor.android.internal.app" &&
                 (now() - startedAt < 15_000 || stopPhase == StopPhase.REOPEN || (pending && adSeen)) &&
@@ -261,7 +277,12 @@ class AdAccessibilityService : AccessibilityService() {
                 return
             }
             outsideAt = 0
-            val main = nodes.any { it.viewIdResourceName?.endsWith(":id/UIPCADTaskList") == true }
+            val main = isTaskPage(nodes)
+            if (!main && nodes.any { it.viewIdResourceName == "$TARGET:id/UISwitch" } &&
+                nodes.any { it.viewIdResourceName == "$TARGET:id/indicatorText" && label(it) == "本地游戏" }) {
+                pauseRun("当前为手游模式，请在外星仔顶部切到 PC 模式后继续")
+                return
+            }
             if (main) inspectMain(nodes) else inspectAd(nodes)
         } finally {
             nodes.asReversed().forEach { it.recycle() }
@@ -272,9 +293,20 @@ class AdAccessibilityService : AccessibilityService() {
         pauseRun("检测到应用市场或安装器，已暂停。返回后可手动继续。")
     }
 
+    private fun isTaskPage(nodes: List<AccessibilityNodeInfo>): Boolean {
+        if (nodes.any { it.viewIdResourceName == "$TARGET:id/UIPCADTaskList" }) return true
+        if (honorMode) return false
+        return taskStages(nodes) != null
+    }
+
+    private fun taskStages(nodes: List<AccessibilityNodeInfo>): List<Int>? {
+        val labels = nodes.filter { it.viewIdResourceName == "$TARGET:id/UIStateTitle" }.map(::label)
+        if (labels.isNotEmpty() || honorMode) return AdPolicy.stageCounts(labels)
+        return AdPolicy.textStages(nodes.filter { it.isVisibleToUser && it.packageName?.toString() == TARGET }.map(::label))
+    }
+
     private fun inspectMain(nodes: List<AccessibilityNodeInfo>) {
-        val labels = nodes.filter { it.viewIdResourceName?.endsWith(":id/UIStateTitle") == true }.map { label(it) }
-        val stages = AdPolicy.stageCounts(labels)
+        val stages = taskStages(nodes)
         val duration = readDuration(nodes)
         if (stages != null) SoloStore.update(this, stages = "阶段一 ${stages[0]}/9　阶段二 ${stages[1]}/3　加油包 ${stages[2]}/9")
         if (pending) {
@@ -316,13 +348,18 @@ class AdAccessibilityService : AccessibilityService() {
             return
         }
         if (now() - lastAction < 2200) return
-        val cta = nodes.firstOrNull { it.viewIdResourceName?.endsWith(":id/UIADSubmitText") == true }
+        val cta = nodes.singleOrNull { it.viewIdResourceName == "$TARGET:id/UIADSubmitText" }
+            ?: if (!honorMode) nodes.singleOrNull {
+                it.isVisibleToUser && it.packageName?.toString() == TARGET && AdPolicy.isRewardAction(label(it))
+            } else null
         val text = cta?.let(::label).orEmpty()
         if (text.contains("明日") || text.contains("已完成") || text.contains("用尽") || text.contains("上限")) {
             pauseRun("外星仔提示：$text")
             return
         }
-        if (cta == null || (!text.contains("广告") && !text.contains("重试") && !text.contains("领取"))) {
+        val shortAction = !honorMode && cta?.viewIdResourceName == "$TARGET:id/UIADSubmitText" &&
+            text in setOf("点广告", "看广告")
+        if (cta == null || !(AdPolicy.isRewardAction(text) || shortAction) || !cta.isEnabled) {
             if (missingMainAt == 0L) missingMainAt = now()
             status("等待领取按钮")
             if (now() - missingMainAt > 20_000) pauseRun("没有可用的领取按钮，稍后可点继续")
@@ -339,7 +376,7 @@ class AdAccessibilityService : AccessibilityService() {
         returnedAt = 0
         outsideReturns = 0
         savePending()
-        val button = nodes.firstOrNull { it.viewIdResourceName?.endsWith(":id/UIADSubmit") == true } ?: cta
+        val button = nodes.singleOrNull { it.viewIdResourceName == "$TARGET:id/UIADSubmit" } ?: cta
         if (click(button)) {
             lastAction = now()
             SoloStore.log(this, "点击领取：$text；计时开始")
@@ -351,11 +388,16 @@ class AdAccessibilityService : AccessibilityService() {
     }
 
     private fun inspectAd(nodes: List<AccessibilityNodeInfo>) {
-        missingMainAt = 0
         if (!pending) {
             if (now() - startedAt < 6000) { status("正在读取外星仔主页"); return }
             if (nodes.any { label(it) == "立即登录" || label(it) == "登录" }) {
                 pauseRun("请先在外星仔登录，再点继续")
+                return
+            }
+            if (!honorMode) {
+                if (missingMainAt == 0L) missingMainAt = now()
+                if (now() - missingMainAt > 20_000) pauseRun("无法核对三个领取阶段，请检查 PC 模式和页面加载状态")
+                else status("等待外星仔领取主页", log = false)
                 return
             }
             pending = true
@@ -368,6 +410,7 @@ class AdAccessibilityService : AccessibilityService() {
             savePending()
             SoloStore.log(this, "继续已有广告，重新计时 20 秒后核对实际阶段")
         }
+        missingMainAt = 0
         if (!adSeen) {
             adSeen = true
             adOpenedAt = now()
@@ -390,7 +433,15 @@ class AdAccessibilityService : AccessibilityService() {
         outsideAt = 0
         status(message)
         try {
-            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$TARGET")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            val settings = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$TARGET"))
+            if (!honorMode) {
+                val resolved = packageManager.resolveActivity(settings,
+                    PackageManager.MATCH_DEFAULT_ONLY or PackageManager.MATCH_SYSTEM_ONLY)
+                settingsPackage = resolved?.activityInfo?.packageName?.takeUnless { it == "android" }
+                    ?: "com.android.settings"
+                settings.setPackage(settingsPackage)
+            } else settingsPackage = "com.android.settings"
+            startActivity(settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             SoloStore.log(this, "打开目标应用信息：$TARGET")
         } catch (t: Throwable) {
             pauseRun("打不开外星仔应用信息：${t.javaClass.simpleName}")
@@ -410,7 +461,7 @@ class AdAccessibilityService : AccessibilityService() {
             return
         }
         if (stopPhase == StopPhase.REOPEN) {
-            if (pkg == TARGET && nodes.any { it.viewIdResourceName == "$TARGET:id/UIPCADTaskList" }) {
+            if (pkg == TARGET && isTaskPage(nodes)) {
                 stopPhase = StopPhase.NONE
                 restarted = true
                 adSeen = true
@@ -421,16 +472,28 @@ class AdAccessibilityService : AccessibilityService() {
             }
             return
         }
-        if (pkg != "com.android.settings") return
-        val detailsMatch = nodes.any { it.viewIdResourceName == "android:id/title" && label(it) == targetLabel }
+        if (pkg != settingsPackage) return
+        val controls = if (honorMode) nodes else nodes.filter {
+            it.packageName?.toString() == settingsPackage && it.isVisibleToUser
+        }
+        val detailsMatch = if (honorMode) {
+            controls.any { it.viewIdResourceName == "android:id/title" && label(it) == targetLabel }
+        } else {
+            val target = controls.singleOrNull { label(it) == targetLabel }
+            target != null && AdPolicy.isAppHeader(target.viewIdResourceName, controls.map(::label))
+        }
         if (detailsMatch) targetDetailsSeen = true
-        val stopButton = nodes.firstOrNull {
-            it.viewIdResourceName == "com.android.settings:id/right_button" && label(it) in stopTexts
+        val stopButton = if (honorMode) {
+            controls.firstOrNull {
+                it.viewIdResourceName == "com.android.settings:id/right_button" && label(it) in stopTexts
+            }
+        } else {
+            controls.singleOrNull { AdPolicy.isForceStop(label(it)) }
         }
         if (stopPhase == StopPhase.OPEN_DETAILS) {
             if (!detailsMatch || stopButton == null) return
             if (!stopButton.isEnabled) { reopenAfterStop("目标强行停止按钮已禁用，重开应用"); return }
-            if (click(stopButton)) {
+            if (clickSettings(stopButton)) {
                 SoloStore.log(this, "点击系统强行停止：$targetLabel")
                 lastAction = now()
                 stopPhase = StopPhase.CONFIRM_STOP
@@ -440,13 +503,20 @@ class AdAccessibilityService : AccessibilityService() {
             return
         }
         if (!targetDetailsSeen) return
-        val message = nodes.firstOrNull { it.viewIdResourceName == "android:id/message" }?.let(::label).orEmpty()
-        val confirm = nodes.firstOrNull {
-            it.viewIdResourceName == "android:id/button1" && (label(it) in stopTexts || label(it) == "确定")
+        val confirm = if (honorMode) {
+            controls.firstOrNull {
+                it.viewIdResourceName == "android:id/button1" && (label(it) in stopTexts || label(it) == "确定")
+            }
+        } else {
+            controls.singleOrNull { AdPolicy.isPositiveStopAction(it.viewIdResourceName, label(it)) }
         }
-        if (!confirmationClicked && confirm != null && (message.contains("强行停止") || message.contains("强制停止") || message.contains("停止该应用"))) {
+        val hasPrompt = if (honorMode) {
+            val message = controls.firstOrNull { it.viewIdResourceName == "android:id/message" }?.let(::label).orEmpty()
+            message.contains("强行停止") || message.contains("强制停止") || message.contains("停止该应用")
+        } else AdPolicy.isStopPrompt(controls.map(::label))
+        if (!confirmationClicked && confirm != null && hasPrompt) {
             if (now() - lastAction < 700) return
-            if (click(confirm)) {
+            if (clickSettings(confirm)) {
                 confirmationClicked = true
                 lastAction = now()
                 SoloStore.log(this, "确认系统强行停止：$targetLabel")
@@ -458,6 +528,24 @@ class AdAccessibilityService : AccessibilityService() {
             reopenAfterStop("目标已停止，冷启动读取实际阶段")
         } else if (confirmationClicked && confirm == null && detailsMatch && now() - lastAction >= 1500) {
             reopenAfterStop("系统确认框已关闭，冷启动读取实际阶段")
+        }
+    }
+
+    /** Never fall back to a coordinate tap on an unfamiliar system settings layout. */
+    private fun clickSettings(node: AccessibilityNodeInfo): Boolean {
+        if (honorMode) return click(node)
+        val original = label(node)
+        if (!node.refresh() || !node.isVisibleToUser || !node.isEnabled ||
+            node.packageName?.toString() != settingsPackage || label(node) != original) return false
+        if (node.isClickable) return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        val parent = node.parent ?: return false
+        try {
+            return parent.packageName?.toString() == settingsPackage && parent.isVisibleToUser &&
+                parent.isEnabled && parent.isClickable && parent.childCount == 1 &&
+                label(parent).let { it.isEmpty() || it == original } &&
+                parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } finally {
+            parent.recycle()
         }
     }
 
@@ -493,8 +581,11 @@ class AdAccessibilityService : AccessibilityService() {
 
     private fun collect(node: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
         out.add(node)
-        if (depth > 40 || out.size > 1200) return
-        for (i in 0 until node.childCount) node.getChild(i)?.let { collect(it, out, depth + 1) }
+        if (depth >= 40) return
+        for (i in 0 until node.childCount) {
+            if (out.size >= 1200) return
+            node.getChild(i)?.let { collect(it, out, depth + 1) }
+        }
     }
 
     private fun label(node: AccessibilityNodeInfo): String = node.text?.toString()?.trim()?.takeIf(String::isNotEmpty)

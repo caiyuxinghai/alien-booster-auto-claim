@@ -50,7 +50,7 @@ public final class DualDaemon {
     private static final int PORT = 34783;
     // The supervisor distinguishes an acknowledged restart from a crash.
     private static final int RESTART_EXIT = 75;
-    private static final String STATUS_PROTOCOL = "[0.14.6] ";
+    private static final String STATUS_PROTOCOL = "[0.15.0] ";
     private static final String TARGET = "com.etalien.booster";
     private static final String[] STORES = {"com.hihonor.appmarket", "com.android.vending", "com.hihonor.gamecenter"};
     private static final Pattern INSTALL_PRIVILEGE = Pattern.compile(
@@ -70,7 +70,7 @@ public final class DualDaemon {
     private static final long INCOMPLETE_WAIT_MS = 2 * 60_000L;
     private static final long NETWORK_RECHECK_MS = 30_000L;
     private static final long INSTALL_RECHECK_MS = 30_000L;
-    private static final List<Integer> DUAL = Arrays.asList(0, 128);
+    private static final List<Integer> HONOR_DUAL = Arrays.asList(0, 128);
     private static final Object WAIT = new Object();
     private static DisplayManager displays;
     private static volatile String state = "IDLE";
@@ -83,6 +83,7 @@ public final class DualDaemon {
     private static volatile Map<Integer, Integer> progress = Collections.emptyMap();
     private static Mode mode = Mode.BACKGROUND;
     private static Thread worker;
+    private static volatile String deviceReport = "NONE";
     private static boolean restartRequested;
 
     private enum Mode {
@@ -119,10 +120,6 @@ public final class DualDaemon {
             return this == BACKGROUND_SOLO || this == FOREGROUND_SOLO || trial();
         }
 
-        List<Integer> fixedProfiles() {
-            return ownerOnly() ? Collections.singletonList(0) : DUAL;
-        }
-
         static Mode fromCommand(String command) {
             for (Mode mode : values()) if (mode.command.equals(command)) return mode;
             return null;
@@ -136,7 +133,6 @@ public final class DualDaemon {
             throw new IOException("Missing app pairing token");
         }
         Looper.prepareMainLooper();
-        displays = buildDisplayManager();
         File policy = new File(DIRECTORY, "network-policy");
         allowMobile = policy.isFile() && "ALLOW_MOBILE".equals(fileText(policy));
         try (ServerSocket server = new ServerSocket()) {
@@ -172,16 +168,18 @@ public final class DualDaemon {
         String nonces = hello[1] + "\t" + hex(random);
         writeLine(socket, "AUTH\t" + hex(random) + "\t" + mac(token, "hello\t" + nonces));
 
-        String[] command = readLine(socket, deadline, 124).split("\\t", -1);
+        String[] command = readLine(socket, deadline, 160).split("\\t", -1);
         String wireAction = command.length == 3 ? command[1] : "";
         boolean noInstallGuard = wireAction.endsWith("_NO_INSTALL_GUARD");
         String action = noInstallGuard ?
             wireAction.substring(0, wireAction.length() - "_NO_INSTALL_GUARD".length()) : wireAction;
+        boolean generic = action.endsWith("_GENERIC");
+        if (generic) action = action.substring(0, action.length() - "_GENERIC".length());
         Mode requested = command.length == 3 ? Mode.fromCommand(action) : null;
         if (command.length != 3 || !"CMD".equals(command[0]) ||
-            (noInstallGuard && requested == null && !"SCHEDULE_ALL_BACKGROUND".equals(action)) ||
+            ((noInstallGuard || generic) && requested == null && !"SCHEDULE_ALL_BACKGROUND".equals(action)) ||
             (requested == null && !action.matches(
-                "STATUS|STOP|NET_WIFI_ONLY|NET_ALLOW_MOBILE|SCHEDULE_ALL_BACKGROUND|RECOVER_STORES|RESTART_HELPER")
+                "STATUS|STOP|NET_WIFI_ONLY|NET_ALLOW_MOBILE|SCHEDULE_ALL_BACKGROUND|RECOVER_STORES|RESTART_HELPER|CHECK_DEVICE|CHECK_RESULT")
                 && !TaskHistory.supports(action)) ||
             !MessageDigest.isEqual(mac(token, "cmd\t" + nonces + "\t" + wireAction)
                 .getBytes(StandardCharsets.US_ASCII), command[2].getBytes(StandardCharsets.US_ASCII))) return;
@@ -197,6 +195,12 @@ public final class DualDaemon {
         }
         synchronized (DualDaemon.class) {
             boolean busy = worker != null && worker.isAlive();
+            if ("CHECK_DEVICE".equals(action) || "CHECK_RESULT".equals(action)) {
+                if ("CHECK_DEVICE".equals(action) && !busy) beginDeviceCheck();
+                reply = "DEVICE\t" + ("CHECK_DEVICE".equals(action) && busy ? "BUSY" : deviceReport);
+                writeLine(socket, reply + "\t" + mac(token, "result\t" + nonces + "\t" + reply));
+                return;
+            }
             if ("RESTART_HELPER".equals(action)) {
                 String error = null;
                 if (busy || hasUnfinishedMarketCleanup()) error = "RESTART_BUSY";
@@ -210,13 +214,13 @@ public final class DualDaemon {
                 restartRequested = true;
             }
             if (busy && ("RECOVER_STORES".equals(action) || "SCHEDULE_ALL_BACKGROUND".equals(action)
-                || (requested != null && "RECOVERING".equals(state)))) {
+                || (requested != null && ("RECOVERING".equals(state) || "CHECKING".equals(deviceReport))))) {
                 reply = "ERR\t" + ("RECOVER_STORES".equals(action) ? "RECOVER_BUSY" : "BUSY");
                 writeLine(socket, reply + "\t" + mac(token, "result\t" + nonces + "\t" + reply));
                 return;
             }
-            if (requested != null) start(requested, noInstallGuard);
-            else if ("SCHEDULE_ALL_BACKGROUND".equals(action)) start(Mode.ALL_BACKGROUND, noInstallGuard);
+            if (requested != null) start(requested, noInstallGuard, !generic);
+            else if ("SCHEDULE_ALL_BACKGROUND".equals(action)) start(Mode.ALL_BACKGROUND, noInstallGuard, !generic);
             else if ("RECOVER_STORES".equals(action)) recoverStores();
             else if (action.startsWith("NET_")) {
                 boolean next = "NET_ALLOW_MOBILE".equals(action);
@@ -298,16 +302,21 @@ public final class DualDaemon {
         return out.toString();
     }
 
-    private static void start(Mode requested, boolean noInstallGuard) {
+    private static void start(Mode requested, boolean noInstallGuard, boolean honorMode) {
         if (worker != null && worker.isAlive()) return;
         mode = requested;
-        System.out.println("DUAL_MODE " + requested.name() + " NO_INSTALL_GUARD=" + noInstallGuard);
+        System.out.println("DUAL_MODE " + requested.name() + " NO_INSTALL_GUARD=" + noInstallGuard +
+            " HONOR=" + honorMode);
         stop = false;
         owner = -1;
         clone = -1;
         progress = Collections.emptyMap();
         update("RUNNING", noInstallGuard ? "下载安装保护已关闭，正在核对账号和网络" : "正在核对安装保护");
-        worker = new Thread(() -> run(requested, noInstallGuard), "dual-claim");
+        if (!requested.foreground && !prepareDisplayManager()) {
+            update("ERROR", "系统未开放虚拟屏，请切换到主屏或无障碍主屏");
+            return;
+        }
+        worker = new Thread(() -> run(requested, noInstallGuard, honorMode), "dual-claim");
         worker.start();
     }
 
@@ -335,7 +344,7 @@ public final class DualDaemon {
         worker.start();
     }
 
-    private static void run(Mode requested, boolean noInstallGuard) {
+    private static void run(Mode requested, boolean noInstallGuard, boolean honorMode) {
         TaskHistory.Status history = new TaskHistory.Status();
         String finalState = "DONE";
         String finalDetail = "本轮已核对所有选定账号";
@@ -351,12 +360,12 @@ public final class DualDaemon {
             boolean continuation = false;
             for (;;) {
                 checkStop();
-                Selection selection = requested.all ? discoverProfiles() : new Selection(requested.fixedProfiles(), 0);
+                Selection selection = selectProfiles(requested, honorMode);
                 if (selection.profiles.isEmpty()) throw new IOException("当前没有可核对的外星仔账号");
                 boolean complete;
                 String result = "";
                 try {
-                    result = runCycle(requested, selection, continuation, noInstallGuard, history);
+                    result = runCycle(requested, selection, continuation, noInstallGuard, history, honorMode);
                     complete = true;
                 } catch (PhoneBatch.Locked locked) {
                     if (requested.foreground || requested.trial()) throw locked;
@@ -401,7 +410,7 @@ public final class DualDaemon {
     }
 
     private static String runCycle(Mode requested, Selection selection, boolean continuation,
-                                   boolean noInstallGuard, TaskHistory.Status history) throws Exception {
+                                   boolean noInstallGuard, TaskHistory.Status history, boolean honorMode) throws Exception {
         history.resetRound();
         Lease lease = new Lease(selection.profiles, noInstallGuard);
         long startedAt = System.currentTimeMillis();
@@ -417,6 +426,9 @@ public final class DualDaemon {
             lease.preflight(requested, selection);
             checkStop();
             PhoneBatch.Control control = new PhoneBatch.Control() {
+                @Override public boolean honorMode() { return honorMode; }
+                @Override public int cloneUser() { return selection.cloneUser; }
+
                 @Override public void accountProgress(Map<Integer, Integer> verified) {
                     for (Map.Entry<Integer,Integer> account : verified.entrySet()) {
                         if (account.getValue() < 0) continue;
@@ -491,6 +503,9 @@ public final class DualDaemon {
             return outcome;
         } catch (Exception failure) {
             outcome = failure instanceof Stopped ? "已暂停" : sanitize(failure.getMessage());
+            if (failure instanceof PhoneBatch.Locked && !requested.foreground && !requested.trial()) {
+                outcome = "本段因锁屏结束，转入等待解锁";
+            }
             if (failure instanceof InstallChangedBeforeAd && !requested.foreground) outcome = null;
             throw failure;
         } finally {
@@ -515,10 +530,14 @@ public final class DualDaemon {
     private static void awaitUnlock(Mode requested, Selection selection) throws Exception {
         update("WAITING", withProgress(selection, "已释放虚拟屏，解锁后自动继续，可点暂停取消"));
         long deadline = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(30);
-        while (SystemClock.elapsedRealtime() < deadline) {
-            awaitNextCycle(requested, selection, 5000);
+        for (;;) {
+            long remaining = deadline - SystemClock.elapsedRealtime();
+            if (remaining <= 0) break;
+            awaitNextCycle(requested, selection, Math.min(remaining, 5000));
+            if (SystemClock.elapsedRealtime() >= deadline) break;
             if (!shell(5, "dumpsys", "power").contains("mWakefulness=Awake")) continue;
-            if (keyguardDismissed(shell(5, "dumpsys", "window", "policy"))) return;
+            if (keyguardDismissed(shell(5, "dumpsys", "window", "policy")) &&
+                    SystemClock.elapsedRealtime() < deadline) return;
         }
         throw new IOException("等待解锁超过 30 分钟，已暂停");
     }
@@ -575,12 +594,26 @@ public final class DualDaemon {
         return false;
     }
 
+    private static Selection selectProfiles(Mode request, boolean honorMode) throws IOException {
+        if (request.ownerOnly()) return new Selection(Collections.singletonList(0), 0);
+        if (request.all) return discoverProfiles();
+        if (honorMode) return new Selection(HONOR_DUAL, 0);
+        Selection available = discoverProfiles();
+        return new Selection(dualProfiles(available.profiles), available.skipped);
+    }
+
+    static List<Integer> dualProfiles(List<Integer> enabled) throws IOException {
+        if (!enabled.contains(0)) throw new IOException("未在主空间找到可用的外星仔");
+        if (enabled.size() < 2) throw new IOException("未检测到可用分身，请选「仅主号」或检查系统分身设置");
+        if (enabled.size() > 2) throw new IOException("发现多个其他空间，请选「全部账号」或「仅主号」");
+        int second = enabled.get(0) == 0 ? enabled.get(1) : enabled.get(0);
+        if (second <= 0) throw new IOException("无法确认分身编号");
+        return Arrays.asList(0, second);
+    }
+
     private static Selection discoverProfiles() throws IOException {
         String users = shell(8, "pm", "list", "users");
-        Set<Integer> identifiers = new TreeSet<>();
-        Matcher rows = PROFILE_ROW.matcher(users);
-        while (rows.find()) identifiers.add(Integer.parseInt(rows.group(1)));
-        if (!identifiers.contains(0)) throw new IOException("无法核对 Android 用户列表");
+        Set<Integer> identifiers = profileIds(users);
         List<Integer> selected = new ArrayList<>();
         int skipped = 0;
         for (int user : identifiers) {
@@ -597,6 +630,20 @@ public final class DualDaemon {
             }
         }
         return new Selection(selected, skipped);
+    }
+
+    static Set<Integer> profileIds(String users) throws IOException {
+        Set<Integer> identifiers = new TreeSet<>();
+        Matcher rows = PROFILE_ROW.matcher(users);
+        while (rows.find()) {
+            try {
+                identifiers.add(Integer.parseInt(rows.group(1)));
+            } catch (NumberFormatException invalid) {
+                throw new IOException("系统用户编号无法识别");
+            }
+        }
+        if (!identifiers.contains(0)) throw new IOException("无法核对 Android 用户列表，请尝试「仅主号」");
+        return identifiers;
     }
 
     private static boolean hasPackage(String listing, String pkg) {
@@ -637,10 +684,16 @@ public final class DualDaemon {
     private static final class Selection {
         final List<Integer> profiles;
         final int skipped;
+        final int cloneUser;
 
         Selection(List<Integer> profiles, int skipped) {
             this.profiles = profiles;
             this.skipped = skipped;
+            int other = -1;
+            for (int user : profiles) {
+                if (user != 0) { other = user; break; }
+            }
+            cloneUser = other;
         }
 
         String skippedNote() {
@@ -1006,6 +1059,52 @@ public final class DualDaemon {
         }
     }
 
+    // Initialize on the shell main looper only for requests that actually use a display.
+    private static boolean prepareDisplayManager() {
+        if (displays != null) return true;
+        try {
+            displays = buildDisplayManager();
+            return displays != null;
+        } catch (Exception | LinkageError unavailable) {
+            System.out.println("DUAL_DIAG DISPLAY_UNAVAILABLE " + unavailable.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private static void beginDeviceCheck() {
+        deviceReport = "CHECKING";
+        boolean managerReady = prepareDisplayManager();
+        worker = new Thread(() -> {
+            String profiles = "UNKNOWN";
+            boolean virtual = false;
+            boolean window = false;
+            try {
+                try {
+                    Selection selection = discoverProfiles();
+                    profiles = selection.profiles.size() + "," + selection.profiles.contains(0) + "," +
+                        selection.profiles.contains(128) + "," + selection.skipped;
+                } catch (IOException inaccessible) {
+                    // A blocked user list does not prevent a single-account task.
+                }
+                String listing = shell(8, "dumpsys", "window", "displays");
+                window = listing.contains("mDisplayId=0") && MAIN_FOCUS.matcher(listing).find()
+                    && new File("/system/bin/uiautomator").canExecute();
+                if (managerReady && window) {
+                    try (Screen screen = new Screen()) {
+                        String dump = shell(8, "dumpsys", "window", "displays");
+                        virtual = Pattern.compile("(?m)^\\s*Display: mDisplayId=" + screen.id() + "\\b")
+                            .matcher(dump).find();
+                    }
+                }
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                System.out.println("DUAL_DIAG DEVICE_CHECK " + failure.getClass().getSimpleName());
+            } finally {
+                deviceReport = profiles + "\t" + window + "\t" + virtual;
+            }
+        }, "device-check");
+        worker.start();
+    }
+
     private static final class Screen implements AutoCloseable {
         private final HandlerThread thread = new HandlerThread("dual-display-frames");
         private ImageReader reader;
@@ -1023,9 +1122,9 @@ public final class DualDaemon {
                 screen = displays.createVirtualDisplay("alien-dual-task", 720, 1600, 320,
                                                        reader.getSurface(), 0x17dc9);
                 if (screen == null || id() <= 0) throw new IOException("系统未创建独立虚拟屏");
-            } catch (RuntimeException | IOException error) {
+            } catch (RuntimeException | IOException | LinkageError error) {
                 close();
-                throw new IOException("无法创建独立虚拟屏", error);
+                throw new IOException("无法创建独立虚拟屏，请切换到主屏或无障碍主屏", error);
             }
         }
 

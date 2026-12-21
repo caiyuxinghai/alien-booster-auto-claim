@@ -71,7 +71,10 @@ internal object PhoneHelperBootstrap {
                     when (reply.lineSequence().lastOrNull()) {
                         "READY" -> null
                         "FAIL_BUSY" -> IOException("助手正在运行或收尾，请暂停任务后再启动")
-                        "FAIL_APP_AUTH" -> IOException("助手授权文件不可读，请重新打开 App 后再试")
+                        "FAIL_OWNER" -> IOException("无法确认机主空间，请切回机主空间并解锁后重试")
+                        "FAIL_UNSUPPORTED" -> IOException("当前系统缺少完整助手需要的 ADB 运行环境，可尝试无障碍主屏")
+                        "FAIL_STATE_UNKNOWN" -> IOException("系统无法核对助手进程，已停止配置，可尝试无障碍主屏")
+                        "FAIL_APP_AUTH" -> IOException("系统无法读取助手授权文件，请重新打开 App，或尝试无障碍主屏")
                         else -> IOException("助手启动未完成，请在助手维护中重试")
                     }
                 } catch (failure: IOException) {

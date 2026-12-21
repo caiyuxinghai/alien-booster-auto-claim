@@ -2,7 +2,9 @@
 
 在本人授权调试的 Android 手机上，通过外星仔加速器页面领取广告时长。程序重新读取页面阶段确认到账。再次开始时按实际进度继续。
 
-## 手机端 0.14.6
+## 手机端 0.15.0
+
+0.15.0 是通用兼容测试版：新增「设备适配与检测」（自动适配 / 通用模式 / 荣耀专用）和「检测本机」。自动适配仅对荣耀 WIN Y（AAP-AN00）启用荣耀专用，其他机型走通用模式；通用模式按实际安装了外星仔的空间查找主号和分身，不再固定荣耀分身 128。完整助手后台虚拟屏改为按需创建，启动助手不再要求虚拟屏；页面缺少控件 ID 时按文字回退读取，并补充识别「点广告」「看广告」短文案。完整助手要求 Android 12 及以上，Android 8–11 默认使用「无障碍主屏」。其他品牌尚未真机验证。
 
 后台整批领取锁屏时释放虚拟屏，最多等待 30 分钟，解锁后自动核对进度。可点「暂停」取消等待。主屏和单条试跑仍需手动继续。
 
@@ -46,7 +48,7 @@
 
 「设置 → 助手维护 → 一键恢复图标」按保护记录恢复被临时停用的商店，区分实际恢复和没有待恢复记录。领取任务运行或等待时，先暂停并完成收尾。重启或恢复期间，领取入口暂不可用。恢复后图标的位置由荣耀桌面决定。
 
-完整助手使用本机 ADB 助手，无需 Shizuku 或无障碍授权；助手仅监听本机回环接口，任务指令经双向认证。启动脚本会检查机型和 APK 版本。
+完整助手使用本机 ADB 助手，无需 Shizuku 或无障碍授权；助手仅监听本机回环接口，任务指令经双向认证。启动脚本会检查 APK 版本和机主空间。
 
 完整助手使用默认保护时，会在首条广告前启用当轮商店保护，结束后恢复已识别商店的原状态。荣耀桌面重新显示商店图标时可能改变位置。仅核对额度及持续模式的等待期间不启用商店保护。无障碍主屏不依赖后台助手，不会停用商店。
 
@@ -69,7 +71,7 @@ $sources = Get-ChildItem mobile/phonehelper -Filter '*.java' -File
 javac --release 8 -encoding UTF-8 -cp $androidJar -d $classesDir $sources.FullName
 if ($LASTEXITCODE -ne 0) { throw '后台助手编译失败' }
 $classes = Get-ChildItem $classesDir -Filter '*.class' -File
-& $d8 --min-api 34 --lib $androidJar --output mobile/recover/dual-helper.jar $classes.FullName
+& $d8 --min-api 31 --lib $androidJar --output mobile/recover/dual-helper.jar $classes.FullName
 if ($LASTEXITCODE -ne 0) { throw '后台助手 DEX 构建失败' }
 Copy-Item mobile/phonehelper/market_lease.sh,mobile/phonehelper/supervise.sh mobile/recover/
 ```
@@ -78,7 +80,7 @@ APK 在 `mobile/android/app/build/outputs/apk/debug/app-debug.apk`。后台助�
 
 ## 兼容性
 
-**荣耀 WIN Y（AAP-AN00，Android 17）**为手机端实测基线。其他 ROM 仍需验证分身、虚拟显示、窗口读取和商店保护。设计、实测与限制见 [手机端经验与验证记录](mobile/NOTES.md)。
+**荣耀 WIN Y（AAP-AN00，Android 17）**为手机端实测基线。0.15.0 的通用模式在该机上以通用路径验证了账号查找、进度读取和收尾；其他品牌真机仍未验证，分身、虚拟显示、窗口读取和商店保护因设备而异。设计、实测与限制见 [手机端经验与验证记录](mobile/NOTES.md)。
 
 仓库还保留 [电脑端 ADB/Python](pc/README.md) 和 [旧版 Android/Shizuku](android/README.md)。
 

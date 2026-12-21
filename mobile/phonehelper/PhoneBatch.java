@@ -29,6 +29,8 @@ final class PhoneBatch {
         void status(int owner, int clone, String detail);
         void check() throws Exception;
         default void accountProgress(Map<Integer, Integer> verified) {}
+        default boolean honorMode() { return true; }
+        default int cloneUser() { return 128; }
         boolean installGuardDisabled();
         void visit(int user, long millis);
         void retry(String reason);
@@ -64,8 +66,13 @@ final class PhoneBatch {
     }
 
     /** Only account-local, recoverable conditions use this exception. */
-    private static final class AccountProblem extends IOException {
-        AccountProblem(String message) { super(message); }
+    static final class AccountProblem extends IOException {
+        final boolean retryable;
+        AccountProblem(String message) { this(message, true); }
+        AccountProblem(String message, boolean retryable) {
+            super(message);
+            this.retryable = retryable;
+        }
     }
 
     private static final class CommandTimeout extends IOException {
@@ -73,13 +80,14 @@ final class PhoneBatch {
     }
 
     private static final class DumpUnavailable extends IOException {
-        DumpUnavailable() { super("读取虚拟屏暂时失败"); }
+        DumpUnavailable() { super("暂时无法读取页面层级"); }
     }
 
     private static final String TARGET = "com.etalien.booster";
     private static final String HOME = ".ui.MainActivity";
     private static final String CONTROLLER = "com.alienbooster.claimer";
     private static final String LAUNCHER = "com.hihonor.android.launcher";
+    private static final List<String> STAGE_TITLES = Arrays.asList("阶段一", "阶段二", "加油包");
     private static final int[] TOTALS = {9, 3, 9};
     private static final List<String> STORES = Arrays.asList(
         "com.hihonor.appmarket", "com.hihonor.gamecenter", "com.huawei.appmarket",
@@ -119,6 +127,8 @@ final class PhoneBatch {
     private final List<Integer> profiles;
     private final Map<Integer, Integer> verified = new LinkedHashMap<>();
     private Integer foregroundUser;
+    private String launcherPackage = LAUNCHER;
+    private boolean plainDump;
 
     private PhoneBatch(int displayId, Control control, File xml, List<Integer> profiles) {
         this.displayId = displayId;
@@ -134,11 +144,11 @@ final class PhoneBatch {
 
     static void run(int displayId, Control control, boolean cloneFirst) throws Exception {
         if (displayId <= 0) throw new IllegalArgumentException("仅允许独立虚拟屏");
-        runProfiles(displayId, control, Arrays.asList(0, 128), cloneFirst ? 1 : 0, false);
+        runProfiles(displayId, control, Arrays.asList(0, control.cloneUser()), cloneFirst ? 1 : 0, false);
     }
 
     static void runForeground(Control control) throws Exception {
-        runProfiles(0, control, Arrays.asList(0, 128), 0, false);
+        runProfiles(0, control, Arrays.asList(0, control.cloneUser()), 0, false);
     }
 
     static void runProfiles(int displayId, Control control, List<Integer> profiles, int rotate,
@@ -181,6 +191,7 @@ final class PhoneBatch {
 
     private boolean runAccounts(int rotate, boolean foregroundContinuation, boolean tryOneAd) throws Exception {
         if (displayId == 0) {
+            if (!control.honorMode()) launcherPackage = resolveLauncher();
             Focus initial = readFocus().get(0);
             if (foregroundContinuation && isTarget(initial) && isHome(initial)) {
                 foregroundUser = initial.user;
@@ -197,7 +208,7 @@ final class PhoneBatch {
         int offset = Math.floorMod(rotate, profiles.size());
         for (int i = 0; i < profiles.size(); i++) {
             int user = profiles.get((offset + i) % profiles.size());
-            String label = user == 0 ? "主号" : user == 128 ? "分身" : "账号 " + user;
+            String label = user == 0 ? "主号" : user == control.cloneUser() ? "分身" : "账号 " + user;
             order.add(new Account(user, label));
         }
         if (tryOneAd) {
@@ -215,7 +226,8 @@ final class PhoneBatch {
                     account.failedVisits = 0;
                     account.lastIssue = null;
                 } catch (AccountProblem unavailable) {
-                    account.failedVisits++;
+                    if (unavailable.retryable) account.failedVisits++;
+                    else account.deferred = true;
                     account.lastIssue = unavailable.getMessage();
                     if (account.eligible()) control.retry(account.label + account.lastIssue);
                     status(account.label + "：" + account.lastIssue
@@ -297,7 +309,7 @@ final class PhoneBatch {
     }
 
     private void status(String detail) {
-        control.status(verified.getOrDefault(0, -1), verified.getOrDefault(128, -1), detail);
+        control.status(verified.getOrDefault(0, -1), verified.getOrDefault(control.cloneUser(), -1), detail);
     }
 
     private void restart(int user) throws Exception {
@@ -340,25 +352,24 @@ final class PhoneBatch {
             if (isHome(guard(user, true))) {
                 try {
                     Files.deleteIfExists(xml.toPath());
-                    String result;
-                    try {
-                        result = shell(13, "uiautomator", "dump", "--windows", xml.getAbsolutePath());
-                    } catch (CommandTimeout | DumpUnavailable unavailable) {
-                        // Recheck physical display/account/protection before another attempt.
-                        guard(user, true);
-                        lastError = unavailable.getMessage();
-                        Thread.sleep(1_500);
-                        continue;
-                    }
-                    if (result.contains("SecurityException") || result.contains("Permission Denial")) {
-                        throw new IOException("系统拒绝读取领取页面");
+                    if (plainDump) {
+                        shell(13, "uiautomator", "dump", xml.getAbsolutePath());
+                    } else {
+                        shell(13, "uiautomator", "dump", "--windows", xml.getAbsolutePath());
                     }
                     if (!isHome(guard(user, true))) throw interruptedPage("读取时已离开外星仔主页");
-                    try {
-                        return readPage(xml, displayId);
-                    } catch (AccountProblem malformed) {
-                        lastError = malformed.getMessage();
+                    return readPage(xml, displayId, control.honorMode(), plainDump);
+                } catch (CommandTimeout | DumpUnavailable unavailable) {
+                    guard(user, true);
+                    lastError = unavailable.getMessage();
+                    // A plain dump has no trustworthy display id, so it can only serve a main-screen run.
+                    if (displayId == 0 && !control.honorMode() && !plainDump) {
+                        plainDump = true;
+                        status("多窗口读取不可用，改用主屏读取");
                     }
+                } catch (AccountProblem malformed) {
+                    if (!malformed.retryable) throw malformed;
+                    lastError = malformed.getMessage();
                 } finally {
                     Files.deleteIfExists(xml.toPath());
                 }
@@ -477,7 +488,25 @@ final class PhoneBatch {
         if (isTarget(current)) return current.user == before.user || current.user == user;
         // Only stopping the account that was visible can reveal the launcher or controller.
         return before.user == user && (current == null || isController(current)
-            || (current.user == 0 && LAUNCHER.equals(current.packageName)));
+            || (current.user == 0 && launcherPackage.equals(current.packageName)));
+    }
+
+    private String resolveLauncher() throws Exception {
+        try {
+            String result = shell(5, "cmd", "package", "resolve-activity", "--brief", "--user", "0",
+                "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME");
+            return launcherFrom(result);
+        } catch (IOException unavailable) {
+            // Unknown launchers must still stop the run if they appear during a transition.
+            return "";
+        }
+    }
+
+    static String launcherFrom(String result) {
+        String[] rows = result.trim().split("\\r?\\n");
+        String component = rows[rows.length - 1].trim();
+        if (!component.matches("[\\w]+(?:\\.[\\w]+)+/[\\w.$]+")) return "";
+        return component.substring(0, component.indexOf('/'));
     }
 
     private static boolean isController(Focus focus) {
@@ -505,9 +534,91 @@ final class PhoneBatch {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
     }
 
-    private static Page readPage(File xml, int displayId) throws IOException {
+    private static int[] center(Element node) {
+        Matcher rect = BOUNDS.matcher(node.getAttribute("bounds"));
+        if (!rect.matches()) return null;
+        int left = Integer.parseInt(rect.group(1));
+        int top = Integer.parseInt(rect.group(2));
+        int right = Integer.parseInt(rect.group(3));
+        int bottom = Integer.parseInt(rect.group(4));
+        if (left >= right || top >= bottom) return null;
+        return new int[]{left + (right - left) / 2, top + (bottom - top) / 2};
+    }
+
+    private static Element windowRoot(Element node) {
+        while (node.getParentNode() instanceof Element && "node".equals(node.getTagName())) {
+            node = (Element) node.getParentNode();
+        }
+        return node;
+    }
+
+    private static boolean enabledAction(Element node) {
+        while (TARGET.equals(node.getAttribute("package")) && "true".equals(node.getAttribute("enabled"))) {
+            if ("true".equals(node.getAttribute("clickable"))) return true;
+            if (!(node.getParentNode() instanceof Element)) break;
+            node = (Element) node.getParentNode();
+        }
+        return false;
+    }
+
+    private static String nodeLabel(Element node) {
+        String text = node.getAttribute("text").trim();
+        return text.isEmpty() ? node.getAttribute("content-desc").trim() : text;
+    }
+
+    // ROMs that strip view ids must expose a single, unambiguous three-row reward layout.
+    private static void readTextLayout(NodeList nodes, List<String> labels, List<int[]> buttons)
+            throws AccountProblem {
+        int[][] titles = new int[TOTALS.length][];
+        List<Element> states = new ArrayList<>();
+        Element action = null;
+        Element window = null;
+        for (int i = 0; i < nodes.getLength(); i++) {
+            Element node = (Element) nodes.item(i);
+            if (!TARGET.equals(node.getAttribute("package"))) continue;
+            String text = nodeLabel(node);
+            int title = STAGE_TITLES.indexOf(text);
+            if (title >= 0) {
+                if (titles[title] != null) throw new AccountProblem("阶段标题重复，未点击");
+                titles[title] = center(node);
+                if (titles[title] == null) throw new AccountProblem("阶段标题位置无法核实");
+            } else if ("已完成".equals(text) || "待解锁".equals(text) || FRACTION.matcher(text).matches()) {
+                states.add(node);
+            } else if (text.replaceAll("[\\s，,：:]", "").matches("(?:看|点)广告(?:领时长)?|广告加载失败点击重试")) {
+                if (action != null) throw new AccountProblem("领取按钮重复，未点击");
+                action = node;
+            } else {
+                continue;
+            }
+            Element root = windowRoot(node);
+            if (window != null && window != root) throw new AccountProblem("阶段与按钮分属不同窗口，未点击");
+            window = root;
+        }
+        if (states.size() != TOTALS.length || titles[0] == null || titles[1] == null || titles[2] == null) return;
+        int gap = Math.min(titles[1][1] - titles[0][1], titles[2][1] - titles[1][1]);
+        if (gap <= 0) throw new AccountProblem("阶段标题顺序无法核实");
+        int bottom = titles[2][1];
+        for (int[] title : titles) {
+            String match = null;
+            for (Element state : states) {
+                int[] point = center(state);
+                if (point == null || point[0] <= title[0] || 2L * Math.abs(point[1] - title[1]) >= gap) continue;
+                if (match != null) throw new AccountProblem("同一阶段有多个进度，未点击");
+                match = nodeLabel(state);
+                bottom = Math.max(bottom, point[1]);
+            }
+            if (match == null) throw new AccountProblem("未找到与阶段对应的进度");
+            labels.add(match);
+        }
+        if (action != null && enabledAction(action)) {
+            int[] point = center(action);
+            if (point != null && point[1] > bottom) buttons.add(point);
+        }
+    }
+
+    static Page readPage(File xml, int displayId, boolean honorMode, boolean plainDump) throws IOException {
         try {
-            if (!xml.isFile() || xml.length() == 0) throw new AccountProblem("页面层级尚未就绪");
+            if (!xml.isFile() || xml.length() == 0) throw new DumpUnavailable();
             if (xml.length() > MAX_OUTPUT) throw new IOException("页面数据过大，未读取");
             // UiAutomator emits UTF-8. Decode first and reject DTDs before Android's parser,
             // whose supported JAXP features differ from desktop Java.
@@ -516,9 +627,19 @@ final class PhoneBatch {
                 throw new IOException("页面数据含非预期的 XML 类型声明");
             }
             InputSource source = new InputSource(new StringReader(contents));
-            NodeList displays = DocumentBuilderFactory.newInstance().newDocumentBuilder()
-                .parse(source).getElementsByTagName("display");
+            org.w3c.dom.Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(source);
+            Element root = document.getDocumentElement();
+            NodeList displays = document.getElementsByTagName("display");
             Element selected = null;
+            if (plainDump) {
+                if (displayId != 0 || honorMode || !"hierarchy".equals(root.getTagName()) ||
+                        (root.hasAttribute("display-id") && !"0".equals(root.getAttribute("display-id"))) ||
+                        (root.hasAttribute("displayId") && !"0".equals(root.getAttribute("displayId"))) ||
+                        displays.getLength() != 0) throw new IOException("无法确认主屏页面来源");
+                selected = root;
+            } else if (displays.getLength() == 0) {
+                throw new DumpUnavailable();
+            }
             for (int i = 0; i < displays.getLength(); i++) {
                 Element display = (Element) displays.item(i);
                 if (Integer.toString(displayId).equals(display.getAttribute("id"))) {
@@ -529,29 +650,40 @@ final class PhoneBatch {
             if (selected == null) throw new AccountProblem("页面数据中暂时没有目标虚拟屏");
             List<String> labels = new ArrayList<>();
             List<int[]> buttons = new ArrayList<>();
+            boolean mobileGames = false;
+            boolean modeSwitch = false;
+            boolean pcTaskList = false;
             NodeList nodes = selected.getElementsByTagName("node");
             for (int i = 0; i < nodes.getLength(); i++) {
                 Element node = (Element) nodes.item(i);
                 if (!TARGET.equals(node.getAttribute("package"))) continue;
                 String id = node.getAttribute("resource-id");
-                String text = node.getAttribute("text").trim();
+                String text = honorMode ? node.getAttribute("text").trim() : nodeLabel(node);
+                if ((TARGET + ":id/indicatorText").equals(id) && "本地游戏".equals(text)) mobileGames = true;
+                if ((TARGET + ":id/UISwitch").equals(id)) modeSwitch = true;
+                if ((TARGET + ":id/UIPCADTaskList").equals(id)) pcTaskList = true;
                 if ((TARGET + ":id/UIStateTitle").equals(id)) labels.add(text);
                 if ((TARGET + ":id/UIADSubmitText").equals(id)
                         && "true".equals(node.getAttribute("enabled"))) {
                     String compact = text.replaceAll("[\\s，,：:]", "");
-                    if (!compact.equals("看广告领时长") && !compact.equals("广告加载失败点击重试")) continue;
-                    Matcher rect = BOUNDS.matcher(node.getAttribute("bounds"));
-                    if (!rect.matches()) continue;
-                    int left = Integer.parseInt(rect.group(1));
-                    int top = Integer.parseInt(rect.group(2));
-                    int right = Integer.parseInt(rect.group(3));
-                    int bottom = Integer.parseInt(rect.group(4));
-                    if (left < right && top < bottom) {
-                        buttons.add(new int[]{left + (right - left) / 2, top + (bottom - top) / 2});
-                    }
+                    if (!compact.equals("看广告领时长") && !compact.equals("广告加载失败点击重试")
+                            && (honorMode || !compact.matches("(?:看|点)广告(?:领时长)?"))) continue;
+                    int[] point = center(node);
+                    if (point != null) buttons.add(point);
                 }
             }
-            if (labels.size() != TOTALS.length) throw new AccountProblem("没有读到三个可核对的阶段");
+            if (labels.isEmpty() && mobileGames && modeSwitch && !pcTaskList) {
+                throw new AccountProblem("当前为手游模式，请在外星仔顶部切到 PC 模式后继续", false);
+            }
+            if (!honorMode && labels.isEmpty()) {
+                buttons.clear();
+                readTextLayout(nodes, labels, buttons);
+            }
+            if (labels.size() != TOTALS.length) {
+                throw new AccountProblem(pcTaskList
+                    ? "PC 主页已打开，阶段进度未加载，请在外星仔核对"
+                    : "没有读到三个可核对的阶段");
+            }
             int[] stages = new int[TOTALS.length];
             boolean allPriorComplete = true;
             for (int i = 0; i < TOTALS.length; i++) {
@@ -645,7 +777,7 @@ final class PhoneBatch {
         }
     }
 
-    private static final class Page {
+    static final class Page {
         final int[] stages;
         final int[] button;
 
@@ -667,6 +799,7 @@ final class PhoneBatch {
         final int user;
         final String label;
         int failedVisits;
+        boolean deferred;
         Page lastPage;
         String lastIssue;
 
@@ -676,6 +809,6 @@ final class PhoneBatch {
         }
 
         boolean complete() { return lastPage != null && lastPage.complete(); }
-        boolean eligible() { return !complete() && failedVisits < 2; }
+        boolean eligible() { return !deferred && !complete() && failedVisits < 2; }
     }
 }

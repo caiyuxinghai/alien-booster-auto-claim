@@ -200,12 +200,13 @@ if [ -z "$BASE" ]; then
   printf 'MARKET_RECOVERY %s\n' "$recovered"
   exit 0
 fi
-[ -f "$BASE.lease" ] && [ ! -f "$BASE.market-stop" ] || fail '任务未续约或已停止。'
+[ -f "$BASE.lease" ] || fail '任务未续约。'
 [ ! -e "$BASE.market-ready" ] && [ ! -e "$BASE.market-restored" ] ||
   fail '这个市场会话已使用，请重新开始。'
 
 trap finish EXIT
 trap 'exit 1' INT TERM
+[ ! -f "$BASE.market-stop" ] || exit 0
 start=$(uptime_s)
 case "$start" in ''|*[!0-9]*) fail '读不到本机计时，未启动市场保护。';; esac
 for user in $PROFILES; do

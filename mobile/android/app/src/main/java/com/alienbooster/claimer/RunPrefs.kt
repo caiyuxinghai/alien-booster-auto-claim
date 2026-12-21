@@ -3,9 +3,28 @@ package com.alienbooster.claimer
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 
 internal object RunPrefs {
     private fun prefs(c: Context) = c.getSharedPreferences("run_settings", Context.MODE_PRIVATE)
+
+    enum class Compatibility(val label: String) {
+        AUTO("自动适配"), GENERIC("通用模式"), HONOR("荣耀专用");
+
+        fun usesHonor(model: String): Boolean = this == HONOR ||
+            (this == AUTO && model.replace('_', '-').equals("AAP-AN00", ignoreCase = true))
+    }
+
+    fun compatibility(c: Context): Compatibility {
+        val value = prefs(c).getString("compatibility", null)
+        return Compatibility.entries.firstOrNull { it.name == value } ?: Compatibility.AUTO
+    }
+
+    fun setCompatibility(c: Context, selection: Compatibility) {
+        prefs(c).edit().putString("compatibility", selection.name).apply()
+    }
+
+    fun honorMode(c: Context) = compatibility(c).usesHonor(Build.MODEL)
 
     fun keepScreenOn(c: Context) = prefs(c).getBoolean("keep_screen_on", false)
 
@@ -19,7 +38,7 @@ internal object RunPrefs {
         prefs(c).edit().putBoolean("disable_install_guard", disabled).apply()
     }
 
-    fun useAccessibility(c: Context) = prefs(c).getBoolean("use_accessibility", false)
+    fun useAccessibility(c: Context) = prefs(c).getBoolean("use_accessibility", Build.VERSION.SDK_INT < 31)
 
     fun setUseAccessibility(c: Context, enabled: Boolean) {
         if (useAccessibility(c) == enabled) return

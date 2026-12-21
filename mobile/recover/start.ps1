@@ -66,6 +66,21 @@ function Invoke-DeviceShell([string]$Program) {
             if ($errorName -eq 'HELPER_REPLACED') {
                 throw '另一处正在重新配置后台助手。请回到手机领取页查看状态。'
             }
+            if ($errorName -eq 'SHELL_USER') {
+                throw '当前调试连接缺少标准 ADB shell 身份，请重新连接手机的 USB 或无线调试。'
+            }
+            if ($errorName -eq 'OWNER') {
+                throw '请在手机机主空间解锁并打开领取助手。当前无法确认机主空间。'
+            }
+            if ($errorName -eq 'TOOLS') {
+                throw '系统缺少完整助手需要的命令或进程读取能力，可在 App 内改用「无障碍主屏」。'
+            }
+            if ($errorName -eq 'APP_AUTH') {
+                throw '系统无法通过 run-as 读取助手授权。请在机主空间打开配套 APK 后重试，仍失败可改用「无障碍主屏」。'
+            }
+            if ($errorName -eq 'START') {
+                throw '系统未确认完整助手启动。请在手机「助手维护」检查连接，或使用「无障碍主屏」。'
+            }
             throw ("配置失败（$errorName）。请保持手机解锁，打开「外星仔领时长」后重试。")
         }
         return $outputText
@@ -87,12 +102,12 @@ try {
         if ($devices.Count -eq 1) { $Serial = $devices[0] }
         elseif ($devices.Count -gt 1) {
             Write-Host ('已连接设备：' + ($devices -join '，'))
-            $Serial = Read-Host '请输入荣耀手机对应的设备地址或序列号'
+            $Serial = Read-Host '请输入目标手机对应的设备地址或序列号'
         } else {
             $Serial = Read-Host '请输入手机「无线调试」页面的 IP 地址和端口（或插好 USB 后直接回车）'
             if (-not $Serial) {
                 $devices = @(Get-Devices)
-                if ($devices.Count -ne 1) { throw '请只连接一台已授权调试的荣耀手机后重试。' }
+                if ($devices.Count -ne 1) { throw '请只连接一台已授权调试的手机后重试。' }
                 $Serial = $devices[0]
             }
         }
@@ -105,11 +120,13 @@ try {
     }
     $state = (Invoke-DeviceAdb @('get-state') | Out-String).Trim()
     if ($state -ne 'device') { throw '手机尚未允许本电脑调试。' }
-    $model = (Invoke-DeviceAdb @('shell','getprop','ro.product.model') | Out-String).Trim()
-    if ($model -notmatch '^AAP[-_]AN00$') { throw ('连接设备型号为 ' + $model + '。这个恢复包只用于荣耀 WIN Y。') }
+    $sdk = (Invoke-DeviceAdb @('shell','getprop','ro.build.version.sdk') | Out-String).Trim()
+    if ($sdk -notmatch '^[0-9]{1,3}$') { throw '无法读取 Android 版本，请检查目标设备和调试授权。' }
+    if ([int]$sdk -lt 31) { throw '完整助手需要 Android 12 或更新版本。可在 App 内尝试「无障碍主屏」。' }
     $package = Invoke-DeviceAdb @('shell','dumpsys','package',$pkg)
-    if (-not ($package | Where-Object { $_ -match '^\s*versionName=0\.14\.6\s*$' })) {
-        throw '手机需要先安装「外星仔领时长」0.14.6。'
+    if (-not ($package | Where-Object { $_ -match '^\s*versionName=0\.15\.0\s*$' }) -or
+        -not ($package | Where-Object { $_ -match '^\s*versionCode=61(?:\s|$)' })) {
+        throw '手机需要先安装配套的「外星仔领时长」0.15.0（版本号 61）。'
     }
     foreach ($name in @('dual-helper.jar','market_lease.sh','supervise.sh')) {
         if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) {
@@ -132,11 +149,20 @@ try {
 set -eu
 umask 077
 d=/data/local/tmp/codex-dual
+[ "$(id -u)" = 2000 ] || { echo FAIL_SHELL_USER; exit 1; }
+[ "$(am get-current-user </dev/null 2>/dev/null)" = 0 ] || { echo FAIL_OWNER; exit 1; }
+for tool in app_process setsid toybox stat ps awk sha256sum; do
+  command -v "$tool" >/dev/null 2>&1 || { echo FAIL_TOOLS; exit 1; }
+done
+set -o pipefail
+ps -A -o USER,PID,ARGS | awk -v self="$$" '
+  ($1 == "shell" || $1 == "2000") && $2 == self && NF >= 3 {found=1}
+  END {exit !found}' || { echo FAIL_TOOLS; exit 1; }
 if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then echo FAIL_PRIVATE_DIR; exit 1; fi
 mkdir -p "$d"
 [ "$(stat -c %u "$d")" = 2000 ] || { echo FAIL_PRIVATE_DIR; exit 1; }
 chmod 700 "$d"
-ps -A -o USER,PID,ARGS | grep -qE '^[[:space:]]*shell[[:space:]]+[0-9]+[[:space:]]+([^ ]*/)?app_process(32|64)?[[:space:]]+/[[:space:]]+DualDaemon[[:space:]]*$' && {
+ps -A -o USER,PID,ARGS | grep -E '^[[:space:]]*(shell|2000)[[:space:]]+[0-9]+[[:space:]]+([^ ]*/)?app_process(32|64)?[[:space:]]+/[[:space:]]+DualDaemon[[:space:]]*$' >/dev/null && {
   if [ REPLACEIDLEHELPER -eq 0 ] &&
      grep -q '^DUAL_DAEMON_READY$' "$d/daemon.log" 2>/dev/null &&
      [ "$(sha256sum "$d/dual-helper.jar" 2>/dev/null | cut -d ' ' -f 1)" = 'HELPERHASH' ]; then
@@ -148,11 +174,11 @@ echo NEED_START
 '@
     $initial = Invoke-DeviceShell ($initialScript.Replace('REPLACEIDLEHELPER', $replace).Replace('HELPERHASH', $helperHash))
     if ($initial -eq 'ALREADY_RUNNING') {
-        Write-Host '后台助手已运行。打开手机「外星仔领时长」，选择「后台」「双号」，再点「开始 / 继续」。'
+        Write-Host '后台助手已运行。打开手机「外星仔领时长」，选择可用模式，再点「开始 / 继续」。'
         exit 0
     }
     if ($initial -ne 'NEED_START') { throw '无法确认手机后台助手状态。' }
-    Write-Host '正在向这台荣耀手机配置后台助手…'
+    Write-Host '正在向这台 Android 手机配置后台助手…'
     $null = Invoke-DeviceAdb @('shell','am','start','--user','0','-n',"$pkg/.MainActivity")
     try {
         $null = Invoke-DeviceAdb @('push',(Join-Path $PSScriptRoot 'dual-helper.jar'),"$remote/helper-$stageId.new")
@@ -168,11 +194,14 @@ exec 9>>setup.lock
 toybox flock -n 0 <&9 || { echo FAIL_BUSY; exit 1; }
 helper_pids() (
   set -o pipefail
-  ps -A -o USER,PID,ARGS | awk '$1 == "shell" && $2 ~ /^[0-9]+$/ &&
-    $3 ~ /(^|\/)app_process(32|64)?$/ && $4 == "/" && $5 == "DualDaemon" && NF == 5 {print $2}'
+  ps -A -o USER,PID,ARGS | awk -v self="$$" '
+    ($1 == "shell" || $1 == "2000") && $2 == self && NF >= 3 {found=1}
+    ($1 == "shell" || $1 == "2000") && $2 ~ /^[0-9]+$/ &&
+    $3 ~ /(^|\/)app_process(32|64)?$/ && $4 == "/" && $5 == "DualDaemon" && NF == 5 {print $2}
+    END {exit !found}'
 )
 alive() {
-  current=$(helper_pids) || return 1
+  current=$(helper_pids) || { echo FAIL_HELPER_STATE_UNKNOWN; exit 1; }
   [ -n "$current" ]
 }
 replace_idle() {
@@ -250,7 +279,7 @@ exit 1
 '@
         $outcome = Invoke-DeviceShell ($setupScript.Replace('STAGEID', $stageId).Replace('REPLACEIDLEHELPER', $replace).Replace('HELPERHASH', $helperHash))
         if ($outcome -notin @('READY','ALREADY_RUNNING')) { throw '后台助手启动结果未确认。' }
-        Write-Host '后台助手已就绪。可以断开电脑，在手机「外星仔领时长」选择「后台」「双号」，再点「开始 / 继续」。'
+        Write-Host '后台助手已就绪。可以断开电脑，在手机「外星仔领时长」选择可用模式，再点「开始 / 继续」。'
     } finally {
         # Clean only this run's randomly named staging files. No user files are touched.
         $null = & $adb -s $Serial shell rm -f "$remote/helper-$stageId.new" "$remote/lease-$stageId.new" "$remote/supervisor-$stageId.new" "$remote/token-$stageId.new"
