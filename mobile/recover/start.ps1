@@ -124,9 +124,9 @@ try {
     if ($sdk -notmatch '^[0-9]{1,3}$') { throw '无法读取 Android 版本，请检查目标设备和调试授权。' }
     if ([int]$sdk -lt 31) { throw '完整助手需要 Android 12 或更新版本。可在 App 内尝试「无障碍主屏」。' }
     $package = Invoke-DeviceAdb @('shell','dumpsys','package',$pkg)
-    if (-not ($package | Where-Object { $_ -match '^\s*versionName=0\.15\.0\s*$' }) -or
-        -not ($package | Where-Object { $_ -match '^\s*versionCode=61(?:\s|$)' })) {
-        throw '手机需要先安装配套的「外星仔领时长」0.15.0（版本号 61）。'
+    if (-not ($package | Where-Object { $_ -match '^\s*versionName=0\.15\.1\s*$' }) -or
+        -not ($package | Where-Object { $_ -match '^\s*versionCode=62(?:\s|$)' })) {
+        throw '手机需要先安装配套的「外星仔领时长」0.15.1（版本号 62）。'
     }
     foreach ($name in @('dual-helper.jar','market_lease.sh','supervise.sh')) {
         if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) {

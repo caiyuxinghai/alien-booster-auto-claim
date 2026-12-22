@@ -25,11 +25,14 @@ class DeviceCompatibilityTest {
     }
 
     @Test fun reportsReflectConfirmedCapabilities() {
-        val alternate = DeviceReport.parse("DEVICE\t2,true,false,0\ttrue\tfalse")
+        val alternate = DeviceReport.parse("DEVICE\t2,true,false,0,true\ttrue\tfalse")
         assertTrue(alternate.dualAvailable(false))
         assertFalse(alternate.dualAvailable(true))
         assertTrue(alternate.describe(false).contains("主屏模式"))
-        val multiple = DeviceReport.parse("DEVICE\t3,true,true,1\ttrue\ttrue")
+        val unconfirmed = DeviceReport.parse("DEVICE\t2,true,false,0,false\ttrue\ttrue")
+        assertFalse(unconfirmed.dualAvailable(false))
+        assertTrue(unconfirmed.describe(false).contains("未确认为分身"))
+        val multiple = DeviceReport.parse("DEVICE\t3,true,true,1,false\ttrue\ttrue")
         assertFalse(multiple.dualAvailable(false))
         assertTrue(multiple.dualAvailable(true))
         assertTrue(multiple.describe(false).contains("全部账号"))
@@ -37,6 +40,6 @@ class DeviceCompatibilityTest {
         assertFalse(blocked.dualAvailable(false))
         assertTrue(blocked.describe(false).contains("无障碍主屏"))
         assertTrue(runCatching { DeviceReport.parse("DEVICE\tBUSY") }.isFailure)
-        assertTrue(runCatching { DeviceReport.parse("DEVICE\t-1,true,true,0\ttrue\tfalse") }.isFailure)
+        assertTrue(runCatching { DeviceReport.parse("DEVICE\t-1,true,true,0,true\ttrue\tfalse") }.isFailure)
     }
 }

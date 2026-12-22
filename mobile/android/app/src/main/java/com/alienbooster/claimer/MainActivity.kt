@@ -273,7 +273,7 @@ class MainActivity : Activity() {
         checks.addView(deviceCheck, LinearLayout.LayoutParams(0, dp(46), 1f))
         copyReport = button("复制检测结果", inactive, ink).apply {
             setOnClickListener {
-                val report = "外星仔领时长 0.15.0\n" + deviceSummary.text + "\n" + checkResult.text
+                val report = "外星仔领时长 0.15.1\n" + deviceSummary.text + "\n" + checkResult.text
                 getSystemService(ClipboardManager::class.java)
                     .setPrimaryClip(ClipData.newPlainText("设备适配", report))
                 toast("已复制设备和兼容性信息")

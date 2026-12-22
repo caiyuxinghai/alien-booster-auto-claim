@@ -50,7 +50,7 @@ public final class DualDaemon {
     private static final int PORT = 34783;
     // The supervisor distinguishes an acknowledged restart from a crash.
     private static final int RESTART_EXIT = 75;
-    private static final String STATUS_PROTOCOL = "[0.15.0] ";
+    private static final String STATUS_PROTOCOL = "[0.15.1] ";
     private static final String TARGET = "com.etalien.booster";
     private static final String[] STORES = {"com.hihonor.appmarket", "com.android.vending", "com.hihonor.gamecenter"};
     private static final Pattern INSTALL_PRIVILEGE = Pattern.compile(
@@ -575,31 +575,77 @@ public final class DualDaemon {
         }
     }
 
-    private static boolean foregroundStillAvailable(List<Integer> profiles) throws IOException {
-        String dump = shell(8, "dumpsys", "window", "displays");
+    static String mainDisplay(String dump) {
         Matcher display = Pattern.compile("(?m)^\\s*Display: mDisplayId=(\\d+)\\b").matcher(dump);
         while (display.find()) {
             if (!"0".equals(display.group(1))) continue;
             int start = display.end();
-            String main = dump.substring(start, display.find() ? display.start() : dump.length());
-            if (LOCKED.matcher(main).find()) return false;
-            Matcher focus = MAIN_FOCUS.matcher(main);
-            if (!focus.find()) return false;
-            int user = Integer.parseInt(focus.group(1));
-            return ("com.alienbooster.claimer".equals(focus.group(2)) && user == 0 &&
-                    focus.group(3).matches("(?:com\\.alienbooster\\.claimer)?\\.MainActivity")) ||
-                (TARGET.equals(focus.group(2)) && profiles.contains(user) &&
-                    focus.group(3).matches("(?:com\\.etalien\\.booster)?\\.ui\\.MainActivity"));
+            return dump.substring(start, display.find() ? display.start() : dump.length());
         }
-        return false;
+        return "";
+    }
+
+    private static boolean foregroundStillAvailable(List<Integer> profiles) throws IOException {
+        String main = mainDisplay(shell(8, "dumpsys", "window", "displays"));
+        if (LOCKED.matcher(main).find()) return false;
+        Matcher focus = MAIN_FOCUS.matcher(main);
+        if (!focus.find()) return false;
+        int user = Integer.parseInt(focus.group(1));
+        return ("com.alienbooster.claimer".equals(focus.group(2)) && user == 0 &&
+                focus.group(3).matches("(?:com\\.alienbooster\\.claimer)?\\.MainActivity")) ||
+            (TARGET.equals(focus.group(2)) && profiles.contains(user) &&
+                focus.group(3).matches("(?:com\\.etalien\\.booster)?\\.ui\\.MainActivity"));
     }
 
     private static Selection selectProfiles(Mode request, boolean honorMode) throws IOException {
         if (request.ownerOnly()) return new Selection(Collections.singletonList(0), 0);
         if (request.all) return discoverProfiles();
-        if (honorMode) return new Selection(HONOR_DUAL, 0);
+        if (honorMode) {
+            if (!unlockedProfile(128)) throw new IOException("荣耀分身未运行或未解锁，请先打开分身或选「仅主号」");
+            return new Selection(HONOR_DUAL, 0);
+        }
         Selection available = discoverProfiles();
-        return new Selection(dualProfiles(available.profiles), available.skipped);
+        List<Integer> pair = dualProfiles(available.profiles);
+        if (!verifiedClone(pair.get(1))) {
+            throw new IOException("系统未确认另一个空间是分身，请选「仅主号」或核对系统分身设置");
+        }
+        return new Selection(pair, available.skipped);
+    }
+
+    private static boolean unlockedProfile(int user) {
+        try {
+            return "RUNNING_UNLOCKED".equals(shell(4, "am", "get-started-user-state",
+                Integer.toString(user)).trim());
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean verifiedClone(int user) {
+        if (user <= 0) return false;
+        try {
+            return isCloneOfOwner(shell(5, "cmd", "user", "list", "-v"), user);
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
+    // Use OS metadata only. A user-editable profile name is not proof of a clone.
+    static boolean isCloneOfOwner(String users, int user) {
+        if (user <= 0) return false;
+        Pattern row = Pattern.compile("^\\s*\\d+:\\s*id=" + user + ",.*[,] type=([^,]+), flags=([^ ]+)(.*)$");
+        for (String line : users.split("\\r?\\n")) {
+            Matcher match = row.matcher(line);
+            if (!match.matches()) continue;
+            String type = match.group(1);
+            List<String> flags = Arrays.asList(match.group(2).split("\\|"));
+            if (type.endsWith(".MANAGED") || flags.contains("MANAGED_PROFILE") ||
+                    flags.contains("DISABLED") || flags.contains("QUIET_MODE")) return false;
+            boolean clone = type.endsWith("profile.CLONE") || flags.contains("CLONED_PROFILE") ||
+                flags.contains("CLONE_PROFILE");
+            return clone && match.group(3).contains("(parentId=0)");
+        }
+        return false;
     }
 
     static List<Integer> dualProfiles(List<Integer> enabled) throws IOException {
@@ -618,6 +664,10 @@ public final class DualDaemon {
         int skipped = 0;
         for (int user : identifiers) {
             try {
+                if (user != 0 && !unlockedProfile(user)) {
+                    skipped++;
+                    continue;
+                }
                 String id = Integer.toString(user);
                 String installed = shell(5, "pm", "list", "packages", "--user", id, TARGET);
                 if (!checkedTargetListing(installed)) continue;
@@ -1081,13 +1131,15 @@ public final class DualDaemon {
             try {
                 try {
                     Selection selection = discoverProfiles();
+                    boolean cloneVerified = selection.profiles.size() == 2 &&
+                        selection.profiles.contains(0) && verifiedClone(selection.cloneUser);
                     profiles = selection.profiles.size() + "," + selection.profiles.contains(0) + "," +
-                        selection.profiles.contains(128) + "," + selection.skipped;
+                        selection.profiles.contains(128) + "," + selection.skipped + "," + cloneVerified;
                 } catch (IOException inaccessible) {
                     // A blocked user list does not prevent a single-account task.
                 }
                 String listing = shell(8, "dumpsys", "window", "displays");
-                window = listing.contains("mDisplayId=0") && MAIN_FOCUS.matcher(listing).find()
+                window = MAIN_FOCUS.matcher(mainDisplay(listing)).find()
                     && new File("/system/bin/uiautomator").canExecute();
                 if (managerReady && window) {
                     try (Screen screen = new Screen()) {

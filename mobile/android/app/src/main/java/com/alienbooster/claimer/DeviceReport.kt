@@ -8,10 +8,11 @@ internal data class DeviceReport(
     val owner: Boolean,
     val honorClone: Boolean,
     val skipped: Int,
+    val verifiedClone: Boolean,
     val windows: Boolean,
     val virtualDisplay: Boolean
 ) {
-    fun dualAvailable(honor: Boolean) = owner && if (honor) honorClone else accounts == 2
+    fun dualAvailable(honor: Boolean) = owner && if (honor) honorClone else accounts == 2 && verifiedClone
 
     fun describe(honor: Boolean) = buildString {
         append(when {
@@ -19,6 +20,7 @@ internal data class DeviceReport(
             !owner -> "主空间未检测到已启用的外星仔"
             dualAvailable(honor) -> "检测到主号和分身，可试双号"
             !honor && accounts > 2 -> "检测到 ${accounts} 个空间，请选全部账号或仅主号"
+            !honor && accounts == 2 -> "另一空间未确认为分身，建议选仅主号"
             honor && accounts > 1 -> "未检测到荣耀 128 分身，请试通用模式"
             else -> "检测到主号，建议选仅主号"
         })
@@ -27,7 +29,7 @@ internal data class DeviceReport(
         append(when {
             !windows -> "窗口工具检查未通过，建议试无障碍主屏"
             !virtualDisplay -> "虚拟屏未通过，建议试完整助手的主屏模式"
-            else -> "虚拟屏已创建并释放，可试后台领取"
+            else -> "虚拟屏已创建并释放，领取页读取能力需试跑确认"
         })
     }
 
@@ -39,14 +41,15 @@ internal data class DeviceReport(
             if (fields.size != 4 || fields[0] != "DEVICE") invalid()
             val windows = fields[2].toBooleanStrictOrNull() ?: invalid()
             val display = fields[3].toBooleanStrictOrNull() ?: invalid()
-            if (fields[1] == "UNKNOWN") return DeviceReport(null, false, false, 0, windows, display)
+            if (fields[1] == "UNKNOWN") return DeviceReport(null, false, false, 0, false, windows, display)
             val users = fields[1].split(',')
-            if (users.size != 4) invalid()
+            if (users.size != 5) invalid()
             return DeviceReport(
                 users[0].toIntOrNull()?.takeIf { it >= 0 } ?: invalid(),
                 users[1].toBooleanStrictOrNull() ?: invalid(),
                 users[2].toBooleanStrictOrNull() ?: invalid(),
                 users[3].toIntOrNull()?.takeIf { it >= 0 } ?: invalid(),
+                users[4].toBooleanStrictOrNull() ?: invalid(),
                 windows, display
             )
         }
